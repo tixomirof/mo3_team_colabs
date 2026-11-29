@@ -24,6 +24,61 @@ from rag_system import (  # noqa: E402
     retrieve, search_text, _is_refusal,
 )
 from run_experiments import run_suite  # noqa: E402
+import dataclasses  # noqa: E402
+
+import httpx  # noqa: E402
+import numpy as np  # noqa: E402
+
+import rag_system as _rs  # noqa: E402
+
+# Настройки генерации, согласованные с разделом 7 ноутбука (новая базовая конфигурация):
+# лимит ответа 512 токенов (раньше 100 — ответы обрывались), фиксированный seed, окно 16384.
+# rag_system.py не меняем (его использует веб-чат), подменяем функции только внутри этого скрипта.
+GEN_MAX_TOKENS = 512
+GEN_SEED = 42
+NUM_CTX = 16384
+_orig_retrieve = _rs.retrieve
+
+
+def _generate(prompt, params=None, system=None, model=None):
+    """Как rag_system.ollama_generate, но с seed, лимитом 512 и num_ctx=16384."""
+    params = dataclasses.replace(params or _rs.GenParams(), max_new_tokens=GEN_MAX_TOKENS)
+    payload = {
+        "model": model or _rs.OLLAMA_MODEL, "stream": False, "think": False,
+        "messages": [{"role": "system", "content": system or _SYSTEM},
+                     {"role": "user", "content": prompt}],
+        "options": {"temperature": params.temperature, "top_k": params.top_k, "top_p": params.top_p,
+                    "num_predict": params.max_new_tokens, "seed": GEN_SEED, "num_ctx": NUM_CTX},
+    }
+    base = os.getenv("LLM_BASE_URL", os.getenv("OLLAMA_BASE_URL", _rs.OLLAMA_URL)).rstrip("/")
+    with httpx.Client(timeout=300.0) as client:
+        r = client.post(f"{base}/api/chat", json=payload)
+        r.raise_for_status()
+        data = r.json()
+    if data.get("done_reason") == "length":
+        print("  !!! ответ упёрся в лимит", GEN_MAX_TOKENS, flush=True)
+    return (data.get("message") or {}).get("content", "").strip()
+
+
+def _retrieve(query, index, documents, top_k=3):
+    """Исправленный retrieve: ровно top_k резюме (плюс явно названные по номеру), без минимума 5."""
+    docs, dists = _orig_retrieve(query, index, documents, top_k=top_k)
+    n_id = sum(len(_rs.find_docs_by_candidate_id(documents, c)) for c in extract_candidate_ids(query))
+    limit = max(top_k, n_id)
+    return docs[:limit], np.asarray(dists[:limit], dtype="float32")
+
+
+_SYSTEM = (
+    "Ты ассистент по базе резюме. Отвечай на вопрос только по тексту резюме в контексте. "
+    "Игнорируй строку «Категория: ...», если она есть. "
+    "Отвечай прямо по формулировке вопроса (число, список, да/нет — как спрашивают), "
+    "плюс короткое почему по фактам. 1–2 предложения. "
+    "Если точной роли нет, но опыт близкий — предложи таких кандидатов; "
+    "отказ только если совсем мимо. Не выдумывай. Либо ответ, либо отказ — не оба."
+)
+_rs.ollama_generate = _generate
+_rs.retrieve = _retrieve
+retrieve = _retrieve
 
 OUT = Path(os.getenv("TAGS_OUT", str(CACHE_DIR / "compare_tags")))
 THRESHOLD = 55.0
@@ -40,13 +95,13 @@ EXTRA = [
 ]
 
 
-# Три показательных вопроса, подобранные перебором ~20 формулировок «кто из сферы X»
-# на обеих базах (baseline-настройки). Ожидаемые номера — по разметке class.
+# Три показательных вопроса, подобранные перебором 22 формулировок «кто из сферы X»
+# на обеих базах (baseline-настройки, лимит 512, seed 42). Ожидаемые номера — по разметке class.
 SHOWCASE = [
     {"q": "Есть ли в базе специалисты по финансам и бухгалтерии?", "kind": "category",
      "expected": "Кандидат №16, №17, №18", "ids": [16, 17, 18]},
-    {"q": "Кого можно взять на работу в поликлинику?", "kind": "category",
-     "expected": "Кандидат №3 (медицинский представитель)", "ids": [3]},
+    {"q": "Кто из кандидатов работает в торговле и продажах?", "kind": "category",
+     "expected": "Кандидат №10, №11, №12", "ids": [10, 11, 12]},
     {"q": "Кто из кандидатов работает в медицине и здравоохранении?", "kind": "category",
      "expected": "По разметке №1, №2, №3; по тексту резюме к медицине относится только №3", "ids": [3]},
 ]
