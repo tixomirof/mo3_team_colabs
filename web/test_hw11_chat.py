@@ -12,7 +12,7 @@ ROOT = WEB.parent
 
 
 def test_syntax():
-    for folder in (WEB, ROOT / "ml_hw11", ROOT / "labs" / "ml_hw11"):
+    for folder in (WEB, ROOT / "ml_hw11", ROOT / "labs" / "ml_hw11", ROOT / "labs" / "ml_hw12"):
         if not folder.is_dir():
             continue
         for path in folder.glob("*.py"):
@@ -354,6 +354,10 @@ def test_api_mock():
         assert "Базовая RAG" in page.text
         assert "LongRAG" in page.text
         assert "LightRAG" in page.text
+        assert "Поиск ML-HW12" in page.text
+        assert 'id="retriever"' in page.text
+        assert 'id="passes"' in page.text
+        assert 'value="hybrid" selected' in page.text
         assert 'value="mix" selected' in page.text
         assert "Источники (' + items.length + ')'" in page.text or "Источники (" in page.text
         assert "createElement('details')" in page.text or 'createElement("details")' in page.text
@@ -461,6 +465,23 @@ def test_api_mock():
         assert refusal_sources.get("label") == "Базовая RAG"
         assert refusal_sources.get("model")
         assert events[0].get("meta", {}).get("label") == "Базовая RAG"
+
+        hw12 = client.post(
+            "/api/chat",
+            json={
+                "message": "Кто умеет делать химическую завивку?",
+                "approach": "hw12",
+                "retriever": "hybrid",
+                "passes": "iterative",
+            },
+        )
+        hw12_event = _sse_events(hw12.content)[0]
+        assert "[R1]" in hw12_event["content"]
+        assert hw12_event["sources"]["approach"] == "hw12"
+        assert hw12_event["sources"]["searches"] == 2
+        assert hw12_event["sources"]["items"][0]["id"] == "R1"
+        assert "гибридный RRF" in hw12_event["sources"]["label"]
+        assert hw12_event["meta"]["searches"] == 2
 
 
 def main_run():

@@ -58,6 +58,7 @@
           <option value="baseline">Базовая RAG</option>
           <option value="long">LongRAG</option>
           <option value="light">LightRAG</option>
+          <option value="hw12">Поиск ML-HW12</option>
         </select>
       </label>
       <label for="mode" id="mode-field" hidden>Режим LightRAG
@@ -72,9 +73,22 @@
       <label for="tags" id="tags-field" class="check" hidden>
         <span><input id="tags" type="checkbox"> База с тегами</span>
       </label>
+      <label for="retriever" id="retriever-field" hidden>Поиск ML-HW12
+        <select id="retriever">
+          <option value="hybrid" selected>гибридный RRF</option>
+          <option value="dense">dense MiniLM + FAISS</option>
+          <option value="bm25">BM25</option>
+        </select>
+      </label>
+      <label for="passes" id="passes-field" hidden>Режим поиска
+        <select id="passes">
+          <option value="single" selected>однократный</option>
+          <option value="iterative">повторный</option>
+        </select>
+      </label>
     </div>
     <section id="messages" class="messages" aria-live="polite">
-      <div class="message system"><div class="bubble">Напишите сообщение, чтобы начать чат. Под ответом будет свёрнутый список только тех резюме, на которые он ссылается.</div></div>
+      <div class="message system"><div class="bubble">Напишите сообщение, чтобы начать чат. Под ответом будет свёрнутый список только тех резюме, на которые он ссылается. В подходе «Поиск ML-HW12» можно выбрать BM25, dense или гибридный RRF и режим: однократный или повторный.</div></div>
     </section>
     <form id="chat-form" class="composer">
       <input id="message" type="text" placeholder="Сообщение" autocomplete="off" autofocus>
@@ -91,9 +105,15 @@
     const modeField = document.querySelector('#mode-field');
     const tags = document.querySelector('#tags');
     const tagsField = document.querySelector('#tags-field');
+    const retriever = document.querySelector('#retriever');
+    const passes = document.querySelector('#passes');
+    const retrieverField = document.querySelector('#retriever-field');
+    const passesField = document.querySelector('#passes-field');
     function syncMode() {
       modeField.hidden = approach.value !== 'light';
       tagsField.hidden = approach.value !== 'baseline';
+      retrieverField.hidden = approach.value !== 'hw12';
+      passesField.hidden = approach.value !== 'hw12';
     }
     approach.addEventListener('change', syncMode);
     syncMode();
@@ -151,10 +171,12 @@
       const label = (sources && sources.label) || (meta && meta.label) || '';
       const model = (sources && sources.model) || (meta && meta.model) || '';
       const text = [label, model].filter(Boolean).join(' · ');
+      const searches = (sources && sources.searches) || (meta && meta.searches);
+      const captionText = searches ? text + ' · поисков: ' + searches : text;
       if (!text) return;
       const cap = document.createElement('div');
       cap.className = 'caption';
-      cap.textContent = text;
+      cap.textContent = captionText;
       col.appendChild(cap);
     }
     form.addEventListener('submit', async (event) => {
@@ -169,7 +191,14 @@
         const response = await fetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message: text, approach: approach.value, mode: mode.value, tags: approach.value === 'baseline' && tags.checked })
+          body: JSON.stringify({
+            message: text,
+            approach: approach.value,
+            mode: mode.value,
+            tags: approach.value === 'baseline' && tags.checked,
+            retriever: retriever.value,
+            passes: passes.value
+          })
         });
         if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
         const reader = response.body.getReader();

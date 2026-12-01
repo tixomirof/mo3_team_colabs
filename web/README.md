@@ -1,6 +1,6 @@
 # Local AI Chat + RAG по резюме
 
-Чат в браузере. Одна модель Ollama (`qwen3:4b-instruct`) и три подхода поиска: базовая RAG из ML-HW10, LongRAG и LightRAG.
+Чат в браузере. Одна модель Ollama (`qwen3:4b-instruct`). Сохранены базовая RAG, LongRAG и LightRAG. В ML-HW12 добавлена ветка с выбором BM25, dense или гибридного поиска и режима «однократный / повторный».
 
 ## Запуск / остановка (web + LLM вместе)
 
@@ -12,7 +12,7 @@ cd web
 
 Открыть http://127.0.0.1:8000
 
-В шапке чата выберите подход. Для LightRAG появится режим (`naive`, `local`, `global`, `hybrid`, `mix`; по умолчанию `mix`). Все три подхода отвечают одним коротким итоговым текстом по общему промпту. Под ответом — свёрнутый список «Источники (N)» только с теми резюме, на которые ответ ссылается ([R123]); у LongRAG добавляется group_id, у LightRAG — краткие связи. Если ссылок нет, блок не показывается.
+В шапке чата выберите подход. Для LightRAG появится режим (`naive`, `local`, `global`, `hybrid`, `mix`; по умолчанию `mix`). Для «Поиск ML-HW12» появляются способ поиска (BM25, dense MiniLM + FAISS, гибридный RRF) и режим «однократный / повторный». Под ответом этой ветки указано число поисков. Прежние три подхода остаются на месте. Все подходы отвечают одним коротким итоговым текстом. Под ответом — свёрнутый список «Источники (N)» только с теми резюме, на которые ответ ссылается ([R123]); у LongRAG добавляется group_id, у LightRAG — краткие связи. Если ссылок нет, блок не показывается.
 
 `start.ps1` / `stop.ps1` — основной способ: LLM живёт вместе с вебом.
 
@@ -44,4 +44,4 @@ $env:LLM_MODEL="qwen3:4b-instruct"
 python -c "from rag_system import ensure_resume_indices; print({k:v['index'].ntotal for k,v in ensure_resume_indices().items()})"
 ```
 
-Ноутбуки: `labs/Lab05_ML-HW10_resumes.ipynb`, `labs/Lab06_ML-HW11_LongRAG_LightRAG_resumes.ipynb`.
+Ноутбуки: `labs/Lab05_ML-HW10_resumes.ipynb`, `labs/Lab06_ML-HW11_LongRAG_LightRAG_resumes.ipynb`, `labs/Lab07_ML-HW12_Poisk_i_ocenka_RAG.ipynb`. Модуль поиска 12-й работы: `labs/ml_hw12`. Журналы оценки: `data/ML-HW12`.

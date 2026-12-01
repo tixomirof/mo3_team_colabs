@@ -1,0 +1,109 @@
+{
+  "corpus": "ML-HW11 resumes.csv, 400 резюме",
+  "chunking": "фрагменты longrag_chunks-256 из indices.zip, не более 256 токенов Qwen",
+  "chunk_fingerprint": "cd1883d9ccddd6ca",
+  "subcorpus_docs": 39,
+  "subcorpus_chunks": 82,
+  "subcorpus_ids": [
+    "R1",
+    "R3",
+    "R5",
+    "R6",
+    "R12",
+    "R14",
+    "R16",
+    "R25",
+    "R35",
+    "R45",
+    "R58",
+    "R73",
+    "R80",
+    "R81",
+    "R96",
+    "R104",
+    "R110",
+    "R115",
+    "R118",
+    "R120",
+    "R128",
+    "R169",
+    "R187",
+    "R192",
+    "R214",
+    "R221",
+    "R236",
+    "R244",
+    "R258",
+    "R263",
+    "R266",
+    "R273",
+    "R290",
+    "R308",
+    "R321",
+    "R325",
+    "R353",
+    "R360",
+    "R367"
+  ],
+  "embeddings": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+  "dense_metric": "FAISS IndexFlatL2, квадрат L2, сортировка по возрастанию",
+  "bm25": {
+    "k1": 1.5,
+    "b": 0.75,
+    "tokenizer": "нижний регистр, ё→е, слова и числа, общий список стоп-слов"
+  },
+  "rrf": {
+    "c": 60,
+    "n": 10
+  },
+  "generator": "Qwen/Qwen2.5-0.5B-Instruct",
+  "project_generator": "qwen3:4b-instruct",
+  "temperature": 0.1,
+  "answer_limit": 160,
+  "budget": 12000,
+  "chosen_method": "hybrid",
+  "top_k": 5,
+  "max_search_calls": 3,
+  "control": {
+    "group_tokens": 2000,
+    "top_groups": 5,
+    "temperature": 0.1
+  },
+  "index_seconds": 24.039426299976185,
+  "dev_summary": [
+    {
+      "method": "hybrid",
+      "ndcg": 0.7125637469931767,
+      "recall": 0.845117845117845,
+      "mrr": 0.6703703703703704,
+      "questions": 9,
+      "seconds": 0.024933891681333382
+    },
+    {
+      "method": "bm25",
+      "ndcg": 0.6305105831889031,
+      "recall": 0.6026936026936026,
+      "mrr": 0.7222222222222222,
+      "questions": 9,
+      "seconds": 0.00031756665945673984
+    },
+    {
+      "method": "dense",
+      "ndcg": 0.5523692434428611,
+      "recall": 0.6969696969696969,
+      "mrr": 0.5277777777777778,
+      "questions": 9,
+      "seconds": 0.02349612497103711
+    }
+  ],
+  "versions": {
+    "numpy": "2.3.2",
+    "faiss-cpu": "1.16.0",
+    "torch": "2.11.0+cpu",
+    "transformers": "5.7.0",
+    "pandas": "3.0.3",
+    "matplotlib": "3.10.9",
+    "python": "3.11.9"
+  },
+  "answer_cache": false
+}
