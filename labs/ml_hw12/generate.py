@@ -31,8 +31,12 @@ class Generator:
 
 
 class OllamaGenerator(Generator):
-    def __init__(self, url=None, model=PROJECT_GENERATOR, context=16384):
+    def __init__(self, url=None, model=PROJECT_GENERATOR, context=None):
         import httpx
+
+        # Окно 4096 по умолчанию: qwen3:4b-instruct целиком на GPU (16384 занимал ~5 ГиБ VRAM и тормозил ПК).
+        if context is None:
+            context = min(4096, int(os.getenv("OLLAMA_NUM_CTX", "4096")))
 
         self.name = model
         self.url = (url or os.getenv("OLLAMA_BASE_URL") or "http://127.0.0.1:11434").rstrip("/")

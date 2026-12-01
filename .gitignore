@@ -222,3 +222,10 @@ docs/
 specs/
 AGENTS.md
 labs/ML-HW10/tools/
+
+# ML-HW13 (Yandex login profile + local recordings)
+labs/ML-HW13/.chrome_profile/
+labs/ML-HW13/recordings/
+labs/ML-HW13/debug/
+labs/ML-HW13/.mcp_http.pid
+

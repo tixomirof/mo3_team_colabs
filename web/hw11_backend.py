@@ -761,7 +761,7 @@ class Hw11Engine:
             or os.getenv("OLLAMA_BASE_URL")
             or "http://127.0.0.1:11434"
         )
-        context = int(os.getenv("HW11_OLLAMA_CTX", os.getenv("OLLAMA_NUM_CTX", "16384")))
+        context = min(4096, int(os.getenv("HW11_OLLAMA_CTX", os.getenv("OLLAMA_NUM_CTX", "4096"))))  # не больше 4096: модель целиком на GPU
         self.ollama = Ollama(url, context=context)
         await self.ollama.connect()
         # Итоговый ответ во всех трёх подходах генерируется здесь по общему чат-промпту.
@@ -787,7 +787,7 @@ class Hw11Engine:
                 self.detail += (
                     " Снимок LightRAG не загрузился или не совпал с моделью и окном Ollama "
                     f"({len(processed)} из {len(keys)} резюме). "
-                    "Проверьте data/ML-HW11/indices.zip и HW11_OLLAMA_CTX=16384."
+                    "Проверьте data/ML-HW11/indices.zip и HW11_OLLAMA_CTX (сейчас окно принудительно 4096)."
                 )
             else:
                 self.study.light = self.light

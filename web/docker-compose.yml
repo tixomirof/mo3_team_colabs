@@ -1,4 +1,4 @@
-services:
+﻿services:
   web:
     build: .
     container_name: chat_web
@@ -24,9 +24,18 @@ services:
       HW11_DATA_DIR: /repo/data/ML-HW11
       HW11_INDEX_BUNDLE: ${HW11_INDEX_BUNDLE:-/repo/data/ML-HW11/indices.zip}
       HW11_RUNTIME_DIR: /root/.cache/mo3-hw11
-      HW11_OLLAMA_CTX: ${HW11_OLLAMA_CTX:-16384}
-      OLLAMA_NUM_CTX: ${HW11_OLLAMA_CTX:-16384}
+      # Окно Ollama принудительно 4096: qwen3:4b-instruct целиком на GPU (~3 ГиБ VRAM), без лагов ПК.
+      HW11_OLLAMA_CTX: "4096"
+      OLLAMA_NUM_CTX: "4096"
       RAG_ENGINE: ${RAG_ENGINE:-auto}
+      TELEMOST_MCP_URL: ${TELEMOST_MCP_URL:-http://host.docker.internal:8713/mcp}
+      HW13_RECORDINGS_DIR: /repo/labs/ML-HW13/recordings
+      HW13_DIR: /repo/labs/ML-HW13
+      HW15_DIR: /repo/labs/ML-HW15
+      # ML-HW15: полный корпус резюме 11-й лабы (400 шт.) для поиска кандидатов в /aihr
+      HW15_RESUMES_CSV: /repo/data/ML-HW11/resumes.csv
+      # Валидатор вопросов ML-HW14 → ML-HW15: правила + LLM-критик/редактор (0 — только правила)
+      HW15_VALIDATOR_LLM: ${HW15_VALIDATOR_LLM:-1}
     volumes:
       - ..:/repo:ro
       - ${USERPROFILE}/.cache/mo3_ml_hw10_rag:/root/.cache/mo3_ml_hw10_rag
@@ -34,3 +43,4 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
+

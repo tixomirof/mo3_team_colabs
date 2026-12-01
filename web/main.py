@@ -10,6 +10,13 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from hw11_backend import DEFAULT_MODE, MODES, create_engine
+from hw13_backend import (
+    close_session as hw13_close,
+    health_info as hw13_health,
+    router as hw13_router,
+    stream_chat as stream_hw13,
+)
+from hw15_backend import health_info as aihr_health, router as aihr_router
 
 LLM_BACKEND = os.getenv("LLM_BACKEND", "ollama").strip().lower()
 LLM_BASE_URL = os.getenv(
@@ -103,9 +110,12 @@ async def lifespan(app: FastAPI):
         if _hw11 is not None:
             await _hw11.close()
             _hw11 = None
+        await hw13_close()
 
 
 app = FastAPI(lifespan=lifespan)
+app.include_router(aihr_router)
+app.include_router(hw13_router)
 
 
 class ChatRequest(BaseModel):
@@ -115,6 +125,14 @@ class ChatRequest(BaseModel):
     tags: bool = Field(default=False)
     retriever: str = Field(default="hybrid")
     passes: str = Field(default="single")
+
+
+@app.get("/aihr", response_class=HTMLResponse)
+async def aihr_page():
+    html_path = Path("static") / "aihr.html"
+    html = html_path.read_text(encoding="utf-8")
+    html = html.replace("{{MODEL_LABEL}}", MODEL)
+    return html
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -140,6 +158,7 @@ async def _stream_ollama(message: str):
             "top_p": TOP_P,
             "top_k": TOP_K,
             "num_predict": MAX_TOKENS,
+            "num_ctx": 4096,  # модель целиком на GPU, без лагов ПК
         },
     }
     async with httpx.AsyncClient(timeout=None) as client:
@@ -223,6 +242,10 @@ async def chat(request: ChatRequest):
         try:
             approach = (request.approach or "baseline").strip().lower()
             mode = (request.mode or DEFAULT_MODE).strip().lower()
+            if approach == "hw13":
+                async for chunk in stream_hw13(request.message):
+                    yield chunk
+                return
             if approach == "hw12":
                 async for chunk in _stream_hw12(request.message, request.retriever, request.passes):
                     yield chunk
@@ -261,8 +284,18 @@ async def health():
         "rag_base": RAG_BASE if RAG_ENABLED else None,
         "rag_engine": "hw11" if _use_hw11() else ("legacy" if RAG_ENABLED else None),
         "hw11": None,
+        "hw13": None,
         "local": True,
+        "aihr": None,
     }
+    try:
+        info["aihr"] = aihr_health()
+    except Exception as exc:
+        info["aihr"] = {"ready": False, "detail": str(exc)}
+    try:
+        info["hw13"] = await hw13_health()
+    except Exception as exc:
+        info["hw13"] = {"ready": False, "detail": str(exc)}
     if _hw11 is not None:
         info["hw11"] = {
             "status": _hw11.status,

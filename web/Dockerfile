@@ -6,12 +6,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt .
-# CPU-only torch (без CUDA-колёс на гигабайты)
+# CPU-only torch in its own layer so requirements.txt changes do not re-download it.
 RUN pip install --no-cache-dir \
     --index-url https://download.pytorch.org/whl/cpu \
-    torch \
- && pip install --no-cache-dir -r requirements.txt
+    torch
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 

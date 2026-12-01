@@ -1,0 +1,733 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI-HR интервью · HireOS</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; height: 100vh; background: #eef2f7; color: #111827; font: 15px/1.45 Arial, sans-serif; }
+    .app { width: min(100%, 980px); height: 100vh; margin: auto; display: flex; flex-direction: column; background: #fff; box-shadow: 0 0 24px rgba(15,23,42,.06); }
+    header.header { display: flex; align-items: center; gap: 12px; padding: 12px 18px; color: #fff; background: #2563eb; }
+    .avatar { width: 36px; height: 36px; display: grid; place-items: center; border-radius: 50%; background: #dbeafe; color: #1d4ed8; font-weight: 700; flex: none; }
+    .header h1 { margin: 0; font-size: 16px; }
+    .header .status { color: #bfdbfe; font-size: 12px; }
+    .header .spacer { flex: 1; }
+    .header a { color: #dbeafe; font-size: 13px; text-decoration: none; }
+    .header button { background: #1e40af; }
+    button { border: 0; border-radius: 8px; background: #2563eb; color: #fff; padding: 8px 12px; font: inherit; cursor: pointer; }
+    button.secondary { background: #e5e7eb; color: #111827; }
+    button.ghost { background: transparent; color: #2563eb; padding: 4px 6px; }
+    button.danger { background: #fee2e2; color: #991b1b; }
+    button.ok { background: #16a34a; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    input[type="text"], input[type="search"], textarea, select { width: 100%; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 8px; font: inherit; background: #fff; }
+    textarea { resize: none; }
+    .muted { color: #64748b; font-size: 12px; }
+    .error { color: #b91c1c; font-size: 13px; min-height: 0; }
+    .error:empty { display: none; }
+
+    /* верхняя панель выбора */
+    .selbar { display: flex; align-items: center; gap: 10px; padding: 10px 18px; border-bottom: 1px solid #e5e7eb; background: #f8fafc; flex-wrap: wrap; }
+    .chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid #dbe3ee; border-radius: 999px; background: #fff; font-size: 13px; max-width: 100%; color: inherit; font: inherit; text-align: left; }
+    .chip b { font-weight: 600; }
+    .chip .lbl { color: #64748b; }
+    button.chip { cursor: pointer; transition: border-color .15s, background .15s, box-shadow .15s; }
+    button.chip:hover, button.chip:focus-visible { border-color: #2563eb; background: #eff6ff; box-shadow: 0 0 0 3px #dbeafe; outline: none; }
+    button.chip:active { background: #dbeafe; }
+    .info-overlay { z-index: 30; }
+    .info-modal { width: min(100%, 640px); max-height: 86vh; }
+    .info-modal .body { display: block; padding: 16px 18px 20px; overflow-y: auto; min-height: 0; }
+    .info-modal .meta { display: flex; flex-wrap: wrap; gap: 6px 10px; margin: 0 0 12px; }
+    .info-modal .meta span { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; background: #f1f5f9; color: #334155; font-size: 12px; }
+    .info-modal h3 { margin: 14px 0 6px; font-size: 13px; color: #475569; }
+    .info-modal h3:first-child { margin-top: 0; }
+    .info-modal .doc { white-space: pre-wrap; font-size: 13.5px; line-height: 1.5; margin: 0; }
+    .info-modal ul { margin: 0; padding: 0 0 0 18px; }
+    .info-modal li { margin: 0 0 4px; }
+    .selbar .grow { flex: 1; }
+    .progress { font-size: 12px; color: #475569; }
+
+    /* чат */
+    .chat { flex: 1; overflow-y: auto; padding: 18px; background: #f9fafb; }
+    .empty { margin: 60px auto; max-width: 460px; text-align: center; color: #475569; }
+    .empty h2 { margin: 0 0 6px; font-size: 18px; color: #111827; }
+    .msg { display: flex; margin: 0 0 12px; }
+    .msg .bubble { max-width: 78%; padding: 9px 13px; border-radius: 14px; white-space: pre-wrap; }
+    .msg.ai .bubble { background: #fff; border: 1px solid #e5e7eb; border-top-left-radius: 4px; }
+    .msg.candidate { justify-content: flex-end; }
+    .msg.candidate .bubble { background: #2563eb; color: #fff; border-top-right-radius: 4px; }
+    .msg.system { justify-content: center; }
+    .msg.system .bubble { background: transparent; color: #64748b; font-size: 12.5px; text-align: center; max-width: 90%; }
+    .msg .meta { display: block; margin-top: 4px; font-size: 11px; opacity: .7; }
+    .msg.ai.question .bubble { border-left: 3px solid #2563eb; }
+    .badge { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 6px; background: #dcfce7; color: #166534; font-size: 11px; }
+    .badge.warn { background: #fef3c7; color: #92400e; }
+    .src { margin-top: 6px; font-size: 12px; color: #475569; }
+    .typing { color: #64748b; font-size: 13px; padding: 0 18px 8px; background: #f9fafb; }
+    .typing:empty { display: none; }
+    .consent-actions { display: flex; gap: 8px; justify-content: center; margin: 4px 0 14px; }
+    .composer { display: flex; gap: 8px; padding: 12px 18px; border-top: 1px solid #e5e7eb; background: #fff; }
+    .composer textarea { height: 46px; }
+
+    /* модалка */
+    .overlay { position: fixed; inset: 0; background: rgba(15,23,42,.45); display: none; align-items: center; justify-content: center; z-index: 20; padding: 16px; }
+    .overlay.open { display: flex; }
+    .modal { width: min(100%, 860px); max-height: 92vh; display: flex; flex-direction: column; background: #fff; border-radius: 14px; overflow: hidden; }
+    .modal header { display: flex; align-items: center; padding: 12px 16px; border-bottom: 1px solid #e5e7eb; }
+    .modal header h2 { margin: 0; font-size: 16px; flex: 1; }
+    .modal .body { display: grid; grid-template-columns: 1.15fr 1fr; gap: 0; min-height: 0; overflow: hidden; flex: 1; }
+    .modal .col { padding: 12px 16px; overflow-y: auto; min-height: 0; }
+    .modal .col + .col { border-left: 1px solid #e5e7eb; background: #f8fafc; }
+    .modal h3 { margin: 0 0 8px; font-size: 14px; }
+    .row { display: flex; gap: 8px; margin: 0 0 8px; }
+    .results { max-height: 46vh; overflow-y: auto; }
+    .cand { display: block; width: 100%; text-align: left; margin: 0 0 6px; padding: 8px 10px; border: 1px solid #dbe3ee; border-radius: 10px; background: #fff; color: inherit; }
+    .cand:hover { border-color: #93c5fd; }
+    .cand.active { border-color: #2563eb; box-shadow: 0 0 0 2px #dbeafe; }
+    .cand .t { font-weight: 600; font-size: 13px; }
+    .cand .s { font-size: 12px; color: #475569; margin-top: 2px; }
+    mark { background: #fde68a; padding: 0 1px; border-radius: 2px; }
+    .preview { white-space: pre-wrap; font-size: 12.5px; max-height: 24vh; overflow-y: auto; padding: 8px; border: 1px solid #e5e7eb; border-radius: 8px; background: #fff; }
+    .modal footer { display: flex; align-items: center; gap: 10px; padding: 10px 16px; border-top: 1px solid #e5e7eb; }
+    .modal footer .grow { flex: 1; }
+    label.f { display: block; font-size: 12px; color: #475569; margin: 8px 0 4px; }
+
+    /* HR-панель */
+    .drawer { position: fixed; top: 0; right: 0; height: 100vh; width: min(100%, 520px); background: #fff; box-shadow: -8px 0 24px rgba(15,23,42,.15); transform: translateX(105%); transition: transform .2s; z-index: 15; display: flex; flex-direction: column; }
+    .drawer.open { transform: none; }
+    .drawer header { display: flex; align-items: center; padding: 12px 16px; border-bottom: 1px solid #e5e7eb; background: #f8fafc; }
+    .drawer header h2 { margin: 0; font-size: 15px; flex: 1; }
+    .drawer .content { padding: 8px 16px 24px; overflow-y: auto; flex: 1; }
+    details { border: 1px solid #e5e7eb; border-radius: 10px; margin: 8px 0; padding: 0 10px; }
+    details[open] { padding-bottom: 10px; }
+    summary { cursor: pointer; padding: 9px 0; font-weight: 600; font-size: 13.5px; }
+    pre { white-space: pre-wrap; word-break: break-word; font-size: 12px; background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 8px; padding: 8px; max-height: 40vh; overflow-y: auto; margin: 6px 0 0; }
+    .vrow { border-top: 1px dashed #e5e7eb; padding: 8px 0; font-size: 12.5px; }
+    .vrow:first-child { border-top: 0; }
+    .vrow .q { margin: 2px 0; }
+    .vrow ul { margin: 4px 0 0 18px; padding: 0; }
+    .slider { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+    .slider input { flex: 1; }
+    .msg.followup .bubble { border-left: 3px solid #f59e0b; }
+    .msg.summary .bubble { background: #ecfdf5; border: 1px solid #a7f3d0; }
+    .msg.invite_more .bubble { background: #f0f9ff; }
+    .phase { font-size: 12px; color: #475569; }
+    .phase b { color: #0f172a; }
+    .finish-actions { display: flex; gap: 8px; justify-content: center; margin: 6px 0 4px; }
+    @media (max-width: 760px) { .modal .body { grid-template-columns: 1fr; overflow-y: auto; } .modal .col + .col { border-left: 0; border-top: 1px solid #e5e7eb; } .msg .bubble { max-width: 92%; } }
+  </style>
+</head>
+<body>
+  <main class="app">
+    <header class="header">
+      <div class="avatar">HR</div>
+      <div>
+        <h1>AI-HR · первичное интервью</h1>
+        <div class="status">LangGraph · {{MODEL_LABEL}} · num_ctx=4096 · валидатор вопросов ML-HW14</div>
+      </div>
+      <div class="spacer"></div>
+      <a href="/">← Главная</a>
+      <button id="hr-toggle" type="button" title="Инструменты HR для демо и защиты">Панель HR и отчёты</button>
+    </header>
+
+    <section class="selbar">
+      <button type="button" class="chip" id="chip-cand" title="Показать полное резюме выбранного кандидата" aria-haspopup="dialog" aria-controls="info-overlay">
+        <span class="lbl">Кандидат:</span> <b id="sel-cand">не выбран</b>
+      </button>
+      <button type="button" class="chip" id="chip-vac" title="Показать полное описание выбранной вакансии" aria-haspopup="dialog" aria-controls="info-overlay">
+        <span class="lbl">Вакансия:</span> <b id="sel-vac">не выбрана</b>
+      </button>
+      <span class="progress" id="progress"></span>
+      <span class="grow"></span>
+      <button id="open-modal" type="button">Выбрать кандидата и вакансию</button>
+    </section>
+
+    <section class="chat" id="chat">
+      <div class="empty" id="empty">
+        <h2>Здравствуйте!</h2>
+        <p>Это чат первичного интервью от лица <b>соискателя</b>. Выберите резюме кандидата и вакансию — AI-HR поприветствует вас, попросит согласие на запись, а затем сам задаст проверенные вопросы по одному. Вам остаётся только отвечать (и при желании спрашивать о компании).</p>
+        <button id="open-modal-2" type="button">Выбрать кандидата и вакансию</button>
+      </div>
+    </section>
+    <div class="typing" id="typing"></div>
+    <p class="error" id="main-error" style="padding:0 18px"></p>
+    <div class="composer">
+      <textarea id="msg" placeholder="Сначала выберите кандидата и вакансию" disabled></textarea>
+      <button id="send" type="button" disabled>Отправить</button>
+    </div>
+  </main>
+
+  <!-- Всплывашка с полным текстом резюме или вакансии -->
+  <div class="overlay info-overlay" id="info-overlay" role="dialog" aria-modal="true" aria-labelledby="info-title">
+    <div class="modal info-modal">
+      <header>
+        <h2 id="info-title">Подробности</h2>
+        <button class="ghost" id="close-info" type="button" aria-label="Закрыть">✕</button>
+      </header>
+      <div class="body" id="info-body"></div>
+    </div>
+  </div>
+
+  <!-- Модалка выбора -->
+  <div class="overlay" id="overlay" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal">
+      <header>
+        <h2 id="modal-title">Кандидат и вакансия</h2>
+        <button class="ghost" id="close-modal" type="button" aria-label="Закрыть">✕</button>
+      </header>
+      <div class="body">
+        <div class="col">
+          <h3>Поиск кандидатов (резюме)</h3>
+          <div class="row">
+            <input id="q" type="search" placeholder="Слова из резюме: 1С, бухгалтер, менеджер, аналитик…">
+            <button id="q-btn" type="button">Найти</button>
+          </div>
+          <div class="row">
+            <select id="q-cat"><option value="">Все сферы</option></select>
+          </div>
+          <div class="muted" id="q-info">Корпус ML-HW11 загружается…</div>
+          <div class="results" id="results"></div>
+        </div>
+        <div class="col">
+          <h3>Резюме</h3>
+          <div class="preview" id="preview"><span class="muted">Нажмите на кандидата слева, чтобы увидеть резюме.</span></div>
+          <h3 style="margin-top:14px">Вакансия</h3>
+          <select id="vac"></select>
+          <div class="muted" id="vac-desc" style="margin-top:6px"></div>
+          <div id="custom-vac" hidden>
+            <label class="f" for="cv-title">Название</label>
+            <input id="cv-title" type="text" placeholder="Например: Кладовщик">
+            <label class="f" for="cv-req">Требования (через «;»)</label>
+            <input id="cv-req" type="text" placeholder="учёт товара; работа в 1С; инвентаризация">
+          </div>
+          <button class="ghost" id="vac-match" type="button" style="margin-top:6px">Подобрать резюме под вакансию</button>
+        </div>
+      </div>
+      <footer>
+        <span class="muted grow" id="pick-info">Кандидат не выбран.</span>
+        <button class="secondary" id="cancel-modal" type="button">Отмена</button>
+        <button id="confirm" type="button" disabled>Подтвердить и начать</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- HR-панель -->
+  <aside class="drawer" id="drawer" aria-label="Панель HR и отчёты">
+    <header>
+      <h2>Панель HR и отчёты</h2>
+      <button class="ghost" id="hr-close" type="button" aria-label="Закрыть">✕</button>
+    </header>
+    <div class="content">
+      <div class="muted" id="hr-session">Сессия ещё не начата.</div>
+
+      <details open>
+        <summary>Валидация вопросов (ML-HW14 → ML-HW15)</summary>
+        <div class="muted" id="v-summary">Вопросы появятся после согласия кандидата.</div>
+        <div id="v-log"></div>
+        <label class="f" for="v-test">Проверить свою формулировку</label>
+        <div class="row">
+          <input id="v-test" type="text" placeholder="Например: Сколько вам лет?">
+          <button class="secondary" id="v-btn" type="button">Проверить</button>
+        </div>
+        <label class="muted"><input type="checkbox" id="v-llm" checked> с LLM-критиком и редактором</label>
+        <pre id="v-out" hidden></pre>
+      </details>
+
+      <details>
+        <summary>Живые правки сценария (FR-021)</summary>
+        <div class="row">
+          <select id="edit-idx" style="width:120px"></select>
+          <input id="edit-text" type="text" placeholder="Новая формулировка вопроса">
+        </div>
+        <button class="secondary" id="edit-btn" type="button">Заменить вопрос</button>
+        <div class="muted" id="edit-info" style="margin-top:6px">Правка применяется к ещё не заданному вопросу и сначала проходит правила валидатора.</div>
+      </details>
+
+      <details>
+        <summary>Симулятор распознавания речи (BRULE-003 / FR-009)</summary>
+        <div class="slider">
+          <span>Уверенность ASR для следующего ответа</span>
+          <input id="conf" type="range" min="0" max="1" step="0.01" value="0.93">
+          <b id="conf-val">0.93</b>
+        </div>
+        <div class="muted">Порог 0.7: ниже — вопрос повторяется один раз, при повторном провале ответ помечается «неразборчиво».</div>
+      </details>
+
+      <details>
+        <summary>Встреча в Яндекс Телемосте (MCP, ML-HW13)</summary>
+        <button class="secondary" id="telemost-btn" type="button">Создать встречу в Телемосте (MCP)</button>
+        <div class="muted" id="telemost-link" style="margin-top:6px"></div>
+      </details>
+
+      <details>
+        <summary>Ответы на вопросы кандидата (RAG)</summary>
+        <div class="muted">Источники и версии документов — только здесь, не в чате кандидата.</div>
+        <div id="rag-log"></div>
+      </details>
+      <details open>
+        <summary>Оценка полноты ответов (evaluate_answer)</summary>
+        <div class="muted">Неполный ответ → уточняющий вопрос (до 2 на вопрос; «не знаю / пропустим» — пропуск).</div>
+        <div id="eval-log"></div>
+      </details>
+      <details>
+        <summary>Добавить вопрос в сценарий (HR)</summary>
+        <div class="row">
+          <input id="add-text" type="text" placeholder="Новый вопрос — интервью не закончится, пока кандидат не ответит">
+        </div>
+        <button class="secondary" id="add-btn" type="button" disabled>Добавить вопрос</button>
+        <div class="muted" id="add-info" style="margin-top:6px">Вопрос проходит правила валидатора; дискриминационный вопрос не добавляется.</div>
+      </details>
+      <details>
+        <summary>Управление сессией</summary>
+        <button class="danger" id="stop-btn" type="button" disabled>Завершить интервью досрочно</button>
+      </details>
+
+      <details id="reports-box">
+        <summary>Отчёты HR и руководителю, HITL</summary>
+        <div class="muted" id="rep-info">Отчёты появятся после завершения интервью.</div>
+        <div id="reports" hidden>
+          <div class="row" style="margin-top:6px">
+            <a id="dl-json" href="#" download="aihr-report.json">Скачать JSON</a>
+            <a id="dl-md" href="#" download="aihr-report.md">Скачать Markdown</a>
+          </div>
+          <b style="font-size:13px">HR-отчёт</b><pre id="hr-pre"></pre>
+          <b style="font-size:13px">Управленческий отчёт</b><pre id="mgmt-pre"></pre>
+          <label class="f" for="hitl-dec">Решение HR (HITL)</label>
+          <div class="row">
+            <select id="hitl-dec" style="width:170px">
+              <option value="next_stage">Пригласить дальше</option>
+              <option value="reject">Отказ</option>
+              <option value="hold">Отложить</option>
+            </select>
+            <input id="hitl-comment" type="text" placeholder="Комментарий HR">
+          </div>
+          <button id="hitl-btn" type="button">Зафиксировать решение</button>
+        </div>
+      </details>
+
+      <details>
+        <summary>Трассировка узлов LangGraph</summary>
+        <pre id="trace">—</pre>
+      </details>
+      <p class="error" id="hr-error"></p>
+    </div>
+  </aside>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const EMPTY = $("empty");
+    const st = { vacancies: [], vacancy: null, picked: null, session: null, busy: false, lastQuery: "", corpusTotal: 0 };
+
+    function esc(s) { return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+    function showErr(id, msg) { $(id).textContent = msg || ""; }
+    async function api(url, opts) {
+      const res = await fetch(url, opts);
+      const text = await res.text();
+      let data = {};
+      try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { detail: text }; }
+      if (!res.ok) throw new Error((data && data.detail) || ("HTTP " + res.status));
+      return data;
+    }
+    const post = (url, body) => api(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+
+    function setBusy(on, label) {
+      st.busy = on;
+      $("typing").textContent = on ? (label || "AI-HR печатает…") : "";
+      updateComposer();
+    }
+
+    // ---------- модалка ----------
+    function openModal() { $("overlay").classList.add("open"); setTimeout(() => $("q").focus(), 50); if (!$("results").children.length) runSearch(""); }
+    function closeModal() { $("overlay").classList.remove("open"); }
+    function closeInfo() { $("info-overlay").classList.remove("open"); $("info-body").innerHTML = ""; }
+    function openInfo(title, html) {
+      $("info-title").textContent = title;
+      $("info-body").innerHTML = html;
+      $("info-overlay").classList.add("open");
+      setTimeout(() => $("close-info").focus(), 30);
+    }
+    function listBlock(title, items) {
+      const arr = Array.isArray(items) ? items.filter(Boolean) : String(items || "").split(/;|\n/).map((x) => x.trim()).filter(Boolean);
+      if (!arr.length) return "";
+      return `<h3>${esc(title)}</h3><ul>${arr.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
+    }
+    async function showCandidateInfo() {
+      const cid = (st.picked && st.picked.candidate_id) || (st.session && st.session.candidate_id);
+      if (!cid) { openModal(); return; }
+      openInfo("Резюме кандидата", '<p class="muted">Загружаю полный текст резюме…</p>');
+      try {
+        let full = st.picked && (st.picked.document || st.picked.text) ? st.picked : null;
+        if (!full || !full.document) {
+          full = await api("/api/aihr/candidates/" + cid);
+          if (st.picked && st.picked.candidate_id === full.candidate_id) {
+            st.picked.document = full.document;
+            st.picked.text = full.text || full.document;
+            st.picked.chars = full.chars;
+            st.picked.category = full.category || st.picked.category;
+            st.picked.rid = full.rid || st.picked.rid;
+          } else if (!st.picked) {
+            st.picked = full;
+          }
+        }
+        const name = (st.session && st.session.candidate_name) || `Кандидат №${full.candidate_id}`;
+        const meta = [
+          full.candidate_id != null ? `ID ${full.candidate_id}` : "",
+          full.rid || "",
+          full.category || "",
+          full.chars ? `${full.chars} символов` : "",
+        ].filter(Boolean);
+        $("info-title").textContent = name;
+        $("info-body").innerHTML = `<div class="meta">${meta.map((x) => `<span>${esc(x)}</span>`).join("")}</div>`
+          + (full.category ? `<h3>Сфера</h3><p class="doc">${esc(full.category)}</p>` : "")
+          + `<h3>Полный текст резюме</h3><pre class="doc">${esc(full.document || full.text || "Текст резюме недоступен.")}</pre>`;
+      } catch (e) {
+        $("info-body").innerHTML = `<p class="error">${esc(e.message)}</p>`;
+      }
+    }
+    function showVacancyInfo() {
+      const v = (st.session && st.session.vacancy) || st.vacancy;
+      if (!v || !v.title) { openModal(); return; }
+      const meta = [v.company, v.team, v.city, v.id && v.id !== "custom" ? `id: ${v.id}` : (v.id === "custom" ? "своя вакансия" : "")].filter(Boolean);
+      const html = `<div class="meta">${meta.map((x) => `<span>${esc(x)}</span>`).join("")}</div>`
+        + (v.responsibilities ? `<h3>Обязанности</h3><p class="doc">${esc(v.responsibilities)}</p>` : "")
+        + listBlock("Требования", v.requirements)
+        + listBlock("Будет плюсом", v.nice_to_have)
+        + listBlock("Ключевые слова", v.keywords)
+        + (v.description ? `<h3>Описание</h3><p class="doc">${esc(v.description)}</p>` : "");
+      openInfo(v.title, html || '<p class="muted">У вакансии нет дополнительного описания.</p>');
+    }
+    $("open-modal").onclick = openModal; $("open-modal-2").onclick = openModal;
+    $("close-modal").onclick = closeModal; $("cancel-modal").onclick = closeModal;
+    $("overlay").addEventListener("click", (e) => { if (e.target === $("overlay")) closeModal(); });
+    $("chip-cand").onclick = showCandidateInfo;
+    $("chip-vac").onclick = showVacancyInfo;
+    $("close-info").onclick = closeInfo;
+    $("info-overlay").addEventListener("click", (e) => { if (e.target === $("info-overlay")) closeInfo(); });
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      if ($("info-overlay").classList.contains("open")) { closeInfo(); e.stopPropagation(); return; }
+      closeModal();
+      $("drawer").classList.remove("open");
+    });
+
+    function highlight(text, terms) {
+      let html = esc(text);
+      const words = (terms || []).filter((t) => t && !t.startsWith("категория:")).sort((a, b) => b.length - a.length);
+      for (const w of words) {
+        const re = new RegExp("(" + w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "[а-яёa-z]*)", "gi");
+        html = html.replace(re, "<mark>$1</mark>");
+      }
+      return html;
+    }
+
+    async function runSearch(query, useVacancy) {
+      showErr("main-error");
+      $("q-info").textContent = "Ищу…";
+      try {
+        const body = { query: query, top_k: 30, category: $("q-cat").value || null };
+        if (useVacancy && st.vacancy && st.vacancy.id !== "custom") body.vacancy_id = st.vacancy.id;
+        const data = await post("/api/aihr/search", body);
+        st.corpusTotal = data.total_corpus;
+        st.lastQuery = query;
+        const shown = data.candidates.length;
+        $("q-info").textContent = (data.query || data.used_query)
+          ? `Найдено ${data.total_matches} из ${data.total_corpus} резюме по «${data.query || data.used_query}» (показано ${shown}). ${data.note || ""}`
+          : `Корпус ML-HW11: ${data.total_corpus} резюме. Введите слова из резюме для поиска.`;
+        const box = $("results");
+        box.innerHTML = "";
+        for (const c of data.candidates) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "cand" + (st.picked && st.picked.candidate_id === c.candidate_id ? " active" : "");
+          const terms = (c.matched_terms || []).filter((t) => !t.startsWith("категория:"));
+          b.innerHTML = `<div class="t">Кандидат №${c.candidate_id} (${esc(c.rid)}) · ${esc(c.category)}</div>`
+            + (terms.length ? `<div class="s">совпало: ${esc(terms.join(", "))}</div>` : "")
+            + `<div class="s">${highlight(c.snippet, c.matched_terms)}</div>`;
+          b.onclick = () => pickCandidate(c);
+          box.appendChild(b);
+        }
+      } catch (e) { $("q-info").textContent = "Ошибка поиска: " + e.message; }
+    }
+    $("q-btn").onclick = () => runSearch($("q").value.trim());
+    $("q").addEventListener("keydown", (e) => { if (e.key === "Enter") runSearch($("q").value.trim()); });
+    $("q-cat").onchange = () => runSearch($("q").value.trim());
+    $("vac-match").onclick = () => { $("q").value = ""; runSearch("", true); };
+
+    async function pickCandidate(c) {
+      st.picked = c;
+      document.querySelectorAll(".cand").forEach((el) => el.classList.remove("active"));
+      [...document.querySelectorAll(".cand")].find((el) => el.textContent.startsWith(`Кандидат №${c.candidate_id} `))?.classList.add("active");
+      $("preview").textContent = "Загрузка…";
+      try {
+        const full = await api("/api/aihr/candidates/" + c.candidate_id);
+        st.picked = { ...c, ...full, document: full.document || full.text, text: full.text || full.document };
+        $("preview").innerHTML = highlight(st.picked.document, c.matched_terms);
+      } catch (e) { $("preview").textContent = e.message; }
+      updatePick();
+    }
+
+    function renderVacancyDesc() {
+      const v = st.vacancy;
+      $("custom-vac").hidden = !(v && v.id === "custom");
+      if (!v || v.id === "custom") { $("vac-desc").textContent = "Опишите свою вакансию — вопросы будут сгенерированы под неё."; return; }
+      $("vac-desc").textContent = `${v.company} · ${v.city}. Требования: ${(v.requirements || []).join("; ")}.`;
+    }
+    $("vac").onchange = () => {
+      const id = $("vac").value;
+      st.vacancy = id === "custom" ? { id: "custom", title: "" } : st.vacancies.find((v) => v.id === id);
+      renderVacancyDesc(); updatePick();
+    };
+    $("cv-title").oninput = updatePick;
+
+    function updatePick() {
+      const vOk = st.vacancy && (st.vacancy.id !== "custom" || $("cv-title").value.trim());
+      $("confirm").disabled = !(st.picked && vOk);
+      $("pick-info").textContent = st.picked
+        ? `Выбран кандидат №${st.picked.candidate_id} · ${st.picked.category}`
+        : "Кандидат не выбран.";
+    }
+
+    $("confirm").onclick = async () => {
+      if (!st.picked) return;
+      const body = { candidate_id: st.picked.candidate_id, vacancy_id: st.vacancy.id };
+      if (st.vacancy.id === "custom") body.vacancy = { title: $("cv-title").value.trim(), requirements: $("cv-req").value.trim() };
+      closeModal();
+      setBusy(true, "AI-HR открывает сессию…");
+      try {
+        const sess = await post("/api/aihr/sessions", body);
+        st.session = sess;
+        $("sel-cand").textContent = `№${st.picked.candidate_id} · ${st.picked.category}`;
+        $("sel-vac").textContent = sess.vacancy ? sess.vacancy.title : "—";
+        render();
+      } catch (e) { showErr("main-error", e.message); }
+      finally { setBusy(false); }
+    };
+
+    // ---------- чат ----------
+    function render() {
+      const s = st.session;
+      const chat = $("chat");
+      chat.innerHTML = "";
+      if (!s) { chat.appendChild(EMPTY); return; }
+      const hiddenKinds = new Set(["validation"]);
+      for (const m of s.chat || []) {
+        if (hiddenKinds.has(m.kind) || m.hide_from_candidate) continue;
+        const row = document.createElement("div");
+        row.className = `msg ${m.role} ${m.kind || ""}`;
+        // В чате кандидата только живой текст, без бейджей, ASR, источников и служебных пометок.
+        row.innerHTML = `<div class="bubble">${esc(m.text)}</div>`;
+        chat.appendChild(row);
+      }
+      if (s.status === "AWAITING_CONSENT") {
+        const box = document.createElement("div");
+        box.className = "consent-actions";
+        box.innerHTML = '<button class="ok" id="c-yes" type="button">Да, даю согласие</button><button class="secondary" id="c-no" type="button">Нет</button>';
+        chat.appendChild(box);
+        $("c-yes").onclick = () => sendConsent(true);
+        $("c-no").onclick = () => sendConsent(false);
+      }
+      if (s.status === "POST_INTERVIEW_QA") {
+        const box = document.createElement("div");
+        box.className = "finish-actions";
+        box.innerHTML = '<button class="ok" id="f-done" type="button">Вопросов нет, завершить интервью</button>';
+        chat.appendChild(box);
+        $("f-done").onclick = finishInterview;
+      }
+      chat.scrollTop = chat.scrollHeight;
+      const total = (s.questions || []).length;
+      const fu = s.followup_count ? ` · уточнение ${s.followup_count} из 2` : "";
+      $("progress").textContent = s.status === "WAITING_FOR_ANSWER" && total ? `Этап: интервью · вопрос ${Math.min(s.current_q_idx + 1, total)} из ${total}${fu}`
+        : s.status === "POST_INTERVIEW_QA" ? "Этап: ваши вопросы о вакансии"
+        : (s.finished ? "Интервью завершено" : "");
+      updateComposer();
+      renderHr();
+    }
+
+    function updateComposer() {
+      const s = st.session;
+      const can = !!s && !st.busy && (s.status === "WAITING_FOR_ANSWER" || s.status === "POST_INTERVIEW_QA");
+      $("msg").disabled = !can; $("send").disabled = !can;
+      $("msg").placeholder = !s ? "Сначала выберите кандидата и вакансию"
+        : s.status === "AWAITING_CONSENT" ? "Ответьте на запрос согласия кнопкой выше"
+        : s.finished ? "Интервью завершено. Можно выбрать другого кандидата."
+        : s.status === "POST_INTERVIEW_QA" ? "Ваш вопрос о вакансии, команде или условиях (или «нет», чтобы завершить)…"
+        : s.current_followup ? "Дополните ответ на уточняющий вопрос (можно спросить о компании)…"
+        : "Ваш ответ на вопрос AI-HR (или вопрос о компании: удалёнка, зарплата, ДМС, этапы)…";
+    }
+
+    async function sendConsent(given) {
+      setBusy(true, given ? "AI-HR готовит вопросы и проверяет их валидатором (ML-HW14 → 15)… это может занять до минуты" : "AI-HR закрывает сессию…");
+      try {
+        st.session = await post(`/api/aihr/sessions/${st.session.session_id}/consent`, { given });
+        render();
+      } catch (e) { showErr("main-error", e.message); }
+      finally { setBusy(false); if (st.session && !st.session.finished) $("msg").focus(); }
+    }
+
+    async function sendMessage() {
+      const text = $("msg").value.trim();
+      if (!text || !st.session) return;
+      showErr("main-error");
+      const conf = parseFloat($("conf").value);
+      $("msg").value = "";
+      // оптимистично показываем реплику
+      st.session.chat = (st.session.chat || []).concat([{ role: "candidate", kind: st.session.status === "POST_INTERVIEW_QA" ? "post_question" : "answer", text, confidence: 1 }]);
+      render();
+      setBusy(true, "AI-HR обрабатывает ответ…");
+      try {
+        st.session = await post(`/api/aihr/sessions/${st.session.session_id}/message`, { text, confidence: conf });
+        render();
+      } catch (e) { showErr("main-error", e.message); }
+      finally { setBusy(false); $("msg").focus(); }
+    }
+    async function finishInterview() {
+      if (!st.session) return;
+      showErr("main-error");
+      setBusy(true, "AI-HR завершает интервью и формирует отчёты…");
+      try {
+        st.session = await post(`/api/aihr/sessions/${st.session.session_id}/finish`, {});
+        render();
+      } catch (e) { showErr("main-error", e.message); }
+      finally { setBusy(false); }
+    }
+    $("send").onclick = sendMessage;
+    $("msg").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMessage(); } });
+
+    // ---------- HR-панель ----------
+    $("hr-toggle").onclick = () => $("drawer").classList.toggle("open");
+    $("hr-close").onclick = () => $("drawer").classList.remove("open");
+    $("conf").oninput = () => { $("conf-val").textContent = Number($("conf").value).toFixed(2); };
+
+    function renderHr() {
+      const s = st.session;
+      if (!s) return;
+      $("hr-session").textContent = `Сессия ${s.session_id} · статус ${s.status} · ${s.candidate_name} · ${(s.vacancy || {}).title || ""}`;
+      const sum = s.validation_summary || {};
+      $("v-summary").textContent = sum.total
+        ? `Режим ${sum.mode}: валидны сразу ${sum.valid}/${sum.total}, переписано ${sum.rewritten}, среднее качество исходных ${sum.mean_score}/100` + (sum.mean_final_score != null ? `, итоговых ${sum.mean_final_score}/100.` : ".")
+        : "Вопросы появятся после согласия кандидата.";
+      $("v-log").innerHTML = (s.question_validation || []).map((r) => `
+        <div class="vrow">
+          <b>№${r.index} · ${esc(r.topic)}</b> — ${r.valid ? '<span class="badge">OK</span>' : (r.source === "hr_edit_rejected" ? '<span class="badge warn">правка HR отклонена</span>' : '<span class="badge warn">исправлен</span>')} Качество вопроса: ${r.score}${r.improved_question && r.final_score != null ? ` → ${r.final_score}` : ""}/100${r.improved_question && r.final_score != null ? " после правки" : ""}, ${esc(r.mode)}
+          <div class="q">Исходный: ${esc(r.question)}</div>
+          ${r.improved_question ? `<div class="q">Итоговый: <b>${esc(r.improved_question)}</b></div>` : ""}
+          ${(r.issues || []).length ? "<ul>" + r.issues.map((i) => `<li>${esc(i)}</li>`).join("") + "</ul>" : ""}
+          <div class="muted">${(r.steps || []).map(esc).join(" → ")}</div>
+        </div>`).join("");
+      const sel = $("edit-idx");
+      const prev = sel.value;
+      sel.innerHTML = (s.questions || []).map((q, i) => `<option value="${i}" ${i <= s.current_q_idx && (s.status === "WAITING_FOR_ANSWER" || s.status === "POST_INTERVIEW_QA") ? "disabled" : ""}>Вопрос ${i + 1}</option>`).join("");
+      if (prev) sel.value = prev;
+      $("stop-btn").disabled = !(s.questions || []).length || s.finished;
+      $("add-btn").disabled = !(s.status === "WAITING_FOR_ANSWER");
+      $("rag-log").innerHTML = (s.rag_qa_log || []).map((r) => `
+        <div class="vrow">
+          <b>${esc(r.question)}</b> <span class="muted">${esc(r.phase || "")}</span>
+          <div class="q">${esc(r.spoken || r.answer)}</div>
+          ${(r.sources || []).length ? `<div class="muted">Источники: ${esc((r.sources || []).join("; "))}</div>` : ""}
+        </div>`).join("") || '<span class="muted">Вопросов о компании пока не было.</span>';
+      $("eval-log").innerHTML = (s.answer_evaluations || []).map((e) => `
+        <div class="vrow">
+          <b>Вопрос №${e.index}</b> — ${e.complete && !e.skipped ? '<span class="badge">полный</span>' : (e.skipped ? '<span class="badge warn">пропуск / предохранитель</span>' : '<span class="badge warn">неполный → уточнение</span>')} <span class="muted">${esc(e.mode || "")}, уточнений до оценки: ${e.followups_so_far || 0}</span>
+          <div class="q">Ответ: ${esc(e.answer)}</div>
+          ${!e.complete || e.skipped ? `<div class="q">Не хватает: ${esc(e.missing_aspect)}</div>` : ""}
+          ${!e.complete && e.followup_question ? `<div class="q">Уточнение: <b>${esc(e.followup_question)}</b></div>` : ""}
+        </div>`).join("") || '<span class="muted">Оценки появятся после первого ответа.</span>';
+      const hasReport = s.hr_report && Object.keys(s.hr_report).length;
+      $("reports").hidden = !hasReport;
+      $("rep-info").textContent = hasReport ? "" : "Отчёты появятся после завершения интервью.";
+      if (hasReport) {
+        $("hr-pre").textContent = JSON.stringify(s.hr_report, null, 2);
+        $("mgmt-pre").textContent = JSON.stringify(s.management_report, null, 2);
+        $("dl-json").href = `/api/aihr/sessions/${s.session_id}/export?format=json`;
+        $("dl-md").href = `/api/aihr/sessions/${s.session_id}/export?format=md`;
+      }
+      $("trace").textContent = (s.trace || []).map((t, i) => `${String(i + 1).padStart(2, "0")}. [${t.time}] ${t.node}: ${t.message}`).join("\n") || "—";
+    }
+
+    $("edit-btn").onclick = async () => {
+      showErr("hr-error");
+      if (!st.session) return showErr("hr-error", "Сначала начните сессию.");
+      try {
+        const s = await post(`/api/aihr/sessions/${st.session.session_id}/hr-edit`, { index: Number($("edit-idx").value), question: $("edit-text").value.trim() });
+        const r = s.hr_edit_result || {};
+        $("edit-info").textContent = r.applied
+          ? `Правка принята (балл правил ${r.score}${(r.issues || []).length ? "; замечания: " + r.issues.join("; ") : ""}). Будет задана, когда очередь дойдёт до вопроса ${r.index}.`
+          : `Правка отклонена валидатором: ${(r.issues || []).join("; ")}`;
+        st.session = s; render();
+      } catch (e) { showErr("hr-error", e.message); }
+    };
+
+    $("v-btn").onclick = async () => {
+      showErr("hr-error");
+      const q = $("v-test").value.trim();
+      if (!q) return;
+      $("v-out").hidden = false; $("v-out").textContent = "Проверяю…";
+      try {
+        const r = await post("/api/aihr/validate", { question: q, vacancy_id: st.vacancy && st.vacancy.id !== "custom" ? st.vacancy.id : "uchet-1c", candidate_id: st.picked ? st.picked.candidate_id : null, use_llm: $("v-llm").checked });
+        $("v-out").textContent = JSON.stringify({ valid: r.valid, score: r.score, issues: r.issues, improved_question: r.improved_question, mode: r.mode, steps: r.steps }, null, 2);
+      } catch (e) { $("v-out").textContent = e.message; }
+    };
+
+    $("stop-btn").onclick = async () => {
+      if (!st.session) return;
+      setBusy(true, "Формирую отчёты…");
+      try { st.session = await post(`/api/aihr/sessions/${st.session.session_id}/stop`); render(); }
+      catch (e) { showErr("hr-error", e.message); }
+      finally { setBusy(false); }
+    };
+
+    $("hitl-btn").onclick = async () => {
+      try {
+        st.session = await post(`/api/aihr/sessions/${st.session.session_id}/hitl`, { decision: $("hitl-dec").value, comment: $("hitl-comment").value });
+        render();
+      } catch (e) { showErr("hr-error", e.message); }
+    };
+
+    $("add-btn").onclick = async () => {
+      showErr("hr-error");
+      if (!st.session) return showErr("hr-error", "Сначала начните сессию.");
+      try {
+        const s = await post(`/api/aihr/sessions/${st.session.session_id}/hr-add`, { question: $("add-text").value.trim() });
+        const r = s.hr_edit_result || {};
+        $("add-info").textContent = r.applied ? `Добавлен как вопрос №${r.index} (балл правил ${r.score}${(r.issues || []).length ? "; замечания: " + r.issues.join("; ") : ""}).` : `Отклонено валидатором: ${(r.issues || []).join("; ")}`;
+        if (r.applied) $("add-text").value = "";
+        st.session = s; render();
+      } catch (e) { showErr("hr-error", e.message); }
+    };
+
+    $("telemost-btn").onclick = async () => {
+      showErr("hr-error");
+      $("telemost-btn").disabled = true;
+      $("telemost-link").textContent = "Создаю встречу…";
+      try {
+        const data = await post("/api/hw13/create-meeting", { title: "AI-HR интервью" });
+        const wrap = $("telemost-link");
+        wrap.textContent = "";
+        if (data.join_url) {
+          wrap.appendChild(document.createTextNode("Ссылка: "));
+          const a = document.createElement("a");
+          a.href = String(data.join_url); a.target = "_blank"; a.rel = "noopener"; a.textContent = String(data.join_url);
+          wrap.appendChild(a);
+          wrap.appendChild(document.createTextNode(" · Внимание: встреча записывается."));
+        } else { wrap.textContent = data.message || "Не удалось создать встречу."; }
+      } catch (e) { $("telemost-link").textContent = ""; showErr("hr-error", e.message); }
+      finally { $("telemost-btn").disabled = false; }
+    };
+
+    // ---------- старт ----------
+    (async () => {
+      try {
+        const [vac, corp] = await Promise.all([api("/api/aihr/vacancies"), api("/api/aihr/corpus")]);
+        st.vacancies = vac.vacancies;
+        $("vac").innerHTML = vac.vacancies.map((v) => `<option value="${esc(v.id)}">${esc(v.title)}</option>`).join("") + '<option value="custom">Своя вакансия…</option>';
+        st.vacancy = vac.vacancies[0];
+        renderVacancyDesc();
+        $("q-cat").innerHTML = '<option value="">Все сферы</option>' + Object.entries(corp.categories).map(([k, n]) => `<option value="${esc(k)}">${esc(k)} (${n})</option>`).join("");
+        $("q-info").textContent = `Корпус ML-HW11: ${corp.total} резюме.`;
+      } catch (e) { showErr("main-error", "Не удалось загрузить данные AI-HR: " + e.message); }
+    })();
+  </script>
+</body>
+</html>
