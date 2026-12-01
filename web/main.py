@@ -113,6 +113,8 @@ class ChatRequest(BaseModel):
     approach: str = Field(default="baseline")
     mode: str = Field(default=DEFAULT_MODE)
     tags: bool = Field(default=False)
+    retriever: str = Field(default="hybrid")
+    passes: str = Field(default="single")
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -208,12 +210,23 @@ async def _stream_hw11(message: str, approach: str, mode: str, tags: bool = Fals
     yield f"data: {json.dumps({'content': result['answer'], 'sources': result['sources'], 'meta': result.get('meta')}, ensure_ascii=False)}\n\n"
 
 
+async def _stream_hw12(message: str, retriever: str, passes: str):
+    from hw12_backend import answer_chat
+
+    result = await answer_chat(message, retriever, passes)
+    yield f"data: {json.dumps({'content': result['answer'], 'sources': result['sources'], 'meta': result.get('meta')}, ensure_ascii=False)}\n\n"
+
+
 @app.post("/api/chat")
 async def chat(request: ChatRequest):
     async def generate():
         try:
             approach = (request.approach or "baseline").strip().lower()
             mode = (request.mode or DEFAULT_MODE).strip().lower()
+            if approach == "hw12":
+                async for chunk in _stream_hw12(request.message, request.retriever, request.passes):
+                    yield chunk
+                return
             if mode not in MODES:
                 mode = DEFAULT_MODE
             if _use_hw11():

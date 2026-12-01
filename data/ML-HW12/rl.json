@@ -1,0 +1,46 @@
+{
+  "grpo_mixed": {
+    "rewards": [
+      1.0,
+      1.0,
+      0.0,
+      0.0
+    ],
+    "mean": 0.5,
+    "sigma": 0.5,
+    "advantages": [
+      0.9999999800000003,
+      0.9999999800000003,
+      -0.9999999800000003,
+      -0.9999999800000003
+    ]
+  },
+  "grpo_zeros": {
+    "rewards": [
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "mean": 0.0,
+    "sigma": 0.0,
+    "advantages": [
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "ppo_success": {
+    "reward": 1,
+    "value_before_finish": 0.3,
+    "value_after_finish": 0.0,
+    "advantage": 0.7
+  },
+  "ppo_failure": {
+    "reward": 0,
+    "value_before_finish": 0.3,
+    "value_after_finish": 0.0,
+    "advantage": -0.3
+  }
+}
