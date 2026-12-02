@@ -30,6 +30,9 @@
 - Лабораторная работа №5: [Открыть в Google Colab](https://colab.research.google.com/github/tixomirof/mo3_team_colabs/blob/main/labs/Lab05_ML-HW10_resumes.ipynb)
 - Лабораторная работа №6: [Открыть в Google Colab](https://colab.research.google.com/github/tixomirof/mo3_team_colabs/blob/main/labs/Lab06_ML-HW11_LongRAG_LightRAG_resumes.ipynb)
 - Лабораторная работа №7: [Открыть в Google Colab](https://colab.research.google.com/github/tixomirof/mo3_team_colabs/blob/main/labs/Lab07_ML-HW12_Poisk_i_ocenka_RAG.ipynb)
+- Лабораторная работа №8: [Открыть в Google Colab](https://colab.research.google.com/github/tixomirof/mo3_team_colabs/blob/main/labs/Lab08_ML-HW13_telemost_mcp.ipynb)
+- Лабораторная работа №9: [Открыть в Google Colab](https://colab.research.google.com/github/tixomirof/mo3_team_colabs/blob/main/labs/Lab09_ML-HW14_multiagent_ollama.ipynb)
+- Лабораторная работа №10: [Открыть в Google Colab](https://colab.research.google.com/github/tixomirof/mo3_team_colabs/blob/main/labs/Lab10_ML-HW15_langgraph_aihr.ipynb)
 
 Практические работы:
 - Практическая работа №1: [Открыть в Google Colab](https://colab.research.google.com/github/tixomirof/mo3_team_colabs/blob/main/practices/Practice01_Sem2.ipynb)
