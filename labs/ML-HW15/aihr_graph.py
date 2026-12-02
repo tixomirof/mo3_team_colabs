@@ -26,8 +26,17 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
 from knowledge import retrieve_kb
-from llm import chat_json, chat_text
-from question_validator import apply_verdicts, rule_check, validate_questions as run_validator
+from llm import chat_json, chat_text, trim_middle
+from question_validator import (
+    _key_stems,
+    _jaccard,
+    apply_verdicts,
+    check_balance,
+    focus_question,
+    rule_check,
+    safe_template,
+    validate_questions as run_validator,
+)
 
 ASR_THRESHOLD = 0.7
 CONSENT_VERSION = "Согласие на обработку ПДн и участие в AI-интервью v1.3"
@@ -110,6 +119,7 @@ class InterviewState(TypedDict, total=False):
     answer_evaluations: list
     interview_summary: dict
     phase: str
+    gap_plan: list
 
 
 class GeneratedQuestion(BaseModel):
@@ -119,7 +129,7 @@ class GeneratedQuestion(BaseModel):
 
 class PreparedInterview(BaseModel):
     candidate_name: str
-    questions: List[GeneratedQuestion] = Field(min_length=3, max_length=3)
+    questions: List[GeneratedQuestion] = Field(min_length=1, max_length=10)
 
 
 class InterviewScores(BaseModel):
@@ -132,6 +142,104 @@ class InterviewScores(BaseModel):
     unintelligible_flags: List[str]
     summary: str
     justification: str
+
+
+# ---------------------------------------------------------------------------
+# Компактные представления для промптов (num_ctx=4096 нельзя превышать: Ollama вернёт HTTP 400)
+# ---------------------------------------------------------------------------
+RESUME_PROMPT_CHARS = 3200      # резюме до ~9000 символов → голова+хвост
+TRANSCRIPT_PROMPT_CHARS = 2600  # бюджет транскрипта в промпте отчёта
+RAG_PROMPT_CHARS = 700
+VACANCY_PROMPT_CHARS = 600
+
+
+def _clip(text, n: int) -> str:
+    """Обрезка по длине с сохранением начала и конца (середина заменяется маркером)."""
+    return trim_middle(" ".join(str(text or "").split()), n, marker=" […] ")
+
+
+def _clip_keep_lines(text: str, n: int) -> str:
+    text = str(text or "").strip()
+    return text if len(text) <= n else trim_middle(text, n, marker="\n[…середина резюме сокращена…]\n")
+
+
+def compact_vacancy(vacancy: dict) -> str:
+    reqs = "; ".join(str(r) for r in (vacancy.get("requirements") or [])[:6])
+    return _clip(
+        f"{vacancy.get('title')} в {vacancy.get('company')} ({vacancy.get('team') or '—'}). "
+        f"Обязанности: {vacancy.get('responsibilities') or '—'}. Требования: {reqs}.",
+        VACANCY_PROMPT_CHARS,
+    )
+
+
+def compact_transcript(transcript: list, max_chars: int = TRANSCRIPT_PROMPT_CHARS) -> str:
+    """Транскрипт одной строкой на вопрос; длинные ответы и цепочки уточнений сжимаются равномерно."""
+    rows = list(transcript or [])
+    if not rows:
+        return "—"
+    per_row = max(max_chars // len(rows), 260)
+    lines = []
+    for r in rows:
+        flags = []
+        if r.get("unintelligible"):
+            flags.append("НЕРАЗБОРЧИВО")
+        if r.get("skipped"):
+            flags.append("кандидат затруднился")
+        if r.get("complete") is False and not r.get("unintelligible"):
+            flags.append("ответ неполный")
+        if r.get("clarified"):
+            flags.append("после уточнений")
+        head = f"№{r.get('index')} [{r.get('topic')}] В: {_clip(r.get('question'), 130)} "
+        flag = f" ({', '.join(flags)})" if flags else ""
+        fu = r.get("followups") or []
+        tail = f" Уточнений: {len(fu)}." if fu else ""
+        room = max(per_row - len(head) - len(flag) - len(tail) - 6, 90)
+        lines.append(f"{head}О: {_clip(r.get('answer'), room)}{flag}{tail}")
+    return "\n".join(lines)
+
+
+def compact_rag(rag_log: list, max_chars: int = RAG_PROMPT_CHARS) -> str:
+    rows = list(rag_log or [])[-6:]
+    if not rows:
+        return "—"
+    per_row = max(max_chars // len(rows), 120)
+    return "\n".join(
+        f"- В: {_clip(r.get('question'), 80)} О: {_clip(r.get('answer'), max(per_row - 90, 40))}" for r in rows
+    )
+
+
+def fallback_scores(transcript: list, unintel: list, incomplete: list, reason: str) -> "InterviewScores":
+    """Правиловая оценка, если LLM недоступна/вернула мусор/упёрлась в контекст. Отчёт не падает с 500."""
+    n = max(len(transcript), 1)
+    pts, comm = [], []
+    for r in transcript:
+        words = len(str(r.get("answer") or "").split())
+        if r.get("unintelligible"):
+            pts.append(0); comm.append(0)
+        elif r.get("skipped"):
+            pts.append(20); comm.append(30)
+        elif r.get("complete") is False:
+            pts.append(45); comm.append(min(70, 35 + words))
+        else:
+            pts.append(min(90, 65 + words // 4)); comm.append(min(90, 55 + words // 3))
+    tech = round(sum(pts) / n)
+    com = round(sum(comm) / n)
+    fit = max(0, tech - 5)
+    overall = round(0.4 * tech + 0.3 * com + 0.3 * fit)
+    complete = sum(1 for r in transcript if r.get("complete"))
+    risks = ["Автоматическая LLM-оценка недоступна — баллы рассчитаны по правилам (полнота и объём ответов); требуется ручная проверка HR."]
+    risks += [x for x in incomplete[:3]]
+    return InterviewScores(
+        technical_skills=tech, communication=com, vacancy_fit=fit, overall=overall,
+        strengths=[f"Полных ответов: {complete} из {len(transcript)}"] if complete else [],
+        risks=risks,
+        unintelligible_flags=list(unintel),
+        summary=(
+            f"Интервью проведено ({len(transcript)} вопр.), полных ответов: {complete}. "
+            "Качественная оценка LLM не сформирована — баллы получены по правилам, нужна проверка HR."
+        ),
+        justification=f"Режим fallback_rules: {reason[:200]}",
+    )
 
 
 _GRAPH = None
@@ -173,7 +281,14 @@ META_Q_PATTERNS = (
     r"зачем вы спрашива",
     r"почему (вы )?спрашива",
     r"почему этот вопрос",
-    r"что вы имеете в виду",
+    r"что (вы )?имеете (в )?вид[уы]",
+    r"что (вы )?имел[аи]?(сь)? (в )?вид[уы]",
+    r"что вы подразумева",
+    r"что (конкретно )?вы хотите услышать",
+    r"о ч[её]м (вы )?(спрашива|речь)",
+    r"что вы (хотите )?(этим )?(спросить|узнать)",
+    r"что именно имеется",
+    r"что вы имеете",
     r"что имеется в виду",
     r"что именно вы (хотите|имеете|узнать)",
     r"можно (ли )?(по ?)?конкретнее",
@@ -290,6 +405,7 @@ def make_initial_state(
         "answer_evaluations": [],
         "interview_summary": {},
         "phase": "intake",
+        "gap_plan": [],
     }
 
 
@@ -326,7 +442,110 @@ def intake(state: InterviewState) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Gap-first план интервью: сначала сравниваем резюме со ВСЕМИ пунктами вакансии
+# ---------------------------------------------------------------------------
+MAX_GAP_QUESTIONS = 5   # пробелы/неясности, максимум
+MIN_PLAN_QUESTIONS = 4  # минимум вопросов в плане (не «ровно 3»)
+_GENERIC_STEMS = {
+    "опыт", "работ", "знани", "навык", "умени", "ведени", "уровн", "базов", "наличи", "владен", "понима",
+    "самост", "высшее", "любой", "желат", "работа", "ответс", "готовн", "коммун", "сотруд", "компан",
+}
+_STATUS_BY_BUCKET = {0: "в резюме не найдено", 1: "упомянуто кратко, без деталей", 2: "упомянуто — нужно подтвердить"}
+
+
+def _split_responsibilities(text: str) -> list[str]:
+    parts = [p.strip(" .") for p in re.split(r"[;,\n]", str(text or ""))]
+    return [p for p in parts if 8 <= len(p) <= 140]
+
+
+def analyze_gaps(vacancy: dict, resume: str) -> list[dict]:
+    """Детерминированное сравнение резюме со ВСЕМИ requirements / responsibilities / nice_to_have.
+
+    bucket 0 — в резюме нет следов пункта, 1 — упомянут частично/кратко, 2 — выглядит подтверждённым.
+    """
+    def _pfx(stems_: set) -> set:
+        return {x[:5] if len(x) >= 5 and not any(ch.isdigit() for ch in x) else x for x in stems_}
+
+    resume_stems = _pfx(_key_stems(resume))  # морфология: «ремонтных»/«ремонта» → «ремон»
+    items: list[dict] = []
+    for kind, texts in (
+        ("требование", list(vacancy.get("requirements") or [])),
+        ("обязанность", _split_responsibilities(vacancy.get("responsibilities") or "")),
+        ("плюс", list(vacancy.get("nice_to_have") or [])),
+    ):
+        for text in texts:
+            text = " ".join(str(text).split())
+            if not text:
+                continue
+            stems = _pfx({st for st in _key_stems(text) if st not in _GENERIC_STEMS})
+            if not stems:
+                bucket = 1
+            else:
+                hit = len(stems & resume_stems) / len(stems)
+                bucket = 0 if hit == 0 else (1 if hit < 0.5 else 2)
+            if any(_jaccard(stems, it["_stems"]) >= 0.5 for it in items if stems and it["_stems"]):
+                continue  # дубль уже учтённого пункта
+            items.append({"kind": kind, "aspect": text, "bucket": bucket, "status": _STATUS_BY_BUCKET[bucket],
+                          "_stems": stems, "_order": len(items)})
+    rank = {"требование": 0, "обязанность": 1, "плюс": 2}
+    items.sort(key=lambda it: (it["bucket"] * 2 + rank[it["kind"]], it["_order"]))
+    for it in items:
+        it.pop("_stems", None)
+        it.pop("_order", None)
+    return items
+
+
+def build_plan(vacancy: dict, resume: str) -> list[dict]:
+    """Порядок: все ключевые пробелы → (при нехватке) подтверждение основного → ключевой опыт → мотивация."""
+    items = analyze_gaps(vacancy, resume)
+    gaps = [it for it in items if it["bucket"] < 2][:MAX_GAP_QUESTIONS]
+    plan: list[dict] = [dict(it, topic="пробел: " + it["aspect"][:60]) for it in gaps]
+    verify_pool = [it for it in items if it["bucket"] == 2 and it["kind"] != "плюс"]
+    while len(plan) < MIN_PLAN_QUESTIONS - 2 and verify_pool:
+        it = verify_pool.pop(0)
+        plan.append(dict(it, topic="подтверждение: " + it["aspect"][:56]))
+    plan.append({"kind": "опыт", "aspect": "ключевой опыт, ближайший к задачам вакансии", "bucket": 2,
+                 "status": "проверка основного опыта", "topic": "опыт"})
+    plan.append({"kind": "мотивация", "aspect": "интерес к роли и компании", "bucket": 2,
+                 "status": "проверка мотивации", "topic": "проекты и мотивация"})
+    while len(plan) < MIN_PLAN_QUESTIONS and verify_pool:
+        plan.insert(len(plan) - 2, dict(verify_pool.pop(0), topic="подтверждение"))
+    return plan
+
+
+def _plan_item_question(item: dict, vacancy: dict) -> str:
+    if item["kind"] in ("требование", "обязанность", "плюс"):
+        return focus_question(item["kind"], item["aspect"], int(item.get("bucket", 0)))
+    return safe_template(item["topic"], vacancy)
+
+
+_YESNO_START = re.compile(r"^\s*(?:был[аои]?|имел[аи]?|имеете|есть|приходилось|работал[аи]?|умеете|владеете|знакомы|знаете)\s+ли\b", re.IGNORECASE)
+
+
+def _question_looks_ok(q: str) -> bool:
+    q = (q or "").strip()
+    if _YESNO_START.search(q):  # вопрос «да/нет» провоцирует лишние уточнения — просим рассказать
+        return False
+    return (
+        20 <= len(q) <= 320
+        and "?" in q
+        and q.count("?") <= 1
+        and not check_balance(q)
+        and not re.search(r"(?<![а-яё])(\w+)\s+\1(?![а-яё])", q.lower())
+    )
+
+
+def _plural_questions(n: int) -> str:
+    if n % 10 == 1 and n % 100 != 11:
+        return f"{n} вопрос"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return f"{n} вопроса"
+    return f"{n} вопросов"
+
+
 def prepare_interview(state: InterviewState) -> dict:
+    """prepare_plan: gap-first план. 1) сравнение резюме с вакансией, 2) по одному сфокусированному вопросу на пункт."""
     resume = (state.get("resume") or "").strip()
     if state.get("questions"):
         msg = "Вопросы уже подготовлены ранее, повторная генерация не нужна."
@@ -339,42 +558,73 @@ def prepare_interview(state: InterviewState) -> dict:
     )
     cid_hint = ""
     if state.get("candidate_id"):
-        cid_hint = (
-            f" Если в резюме нет ФИО, в candidate_name верни ровно «{fallback_name}»."
-        )
+        cid_hint = f" Если в резюме нет ФИО, в candidate_name верни ровно «{fallback_name}»."
+    plan = build_plan(vacancy, resume)
+    plan_text = "\n".join(
+        f"{i}. [{it['kind']}; {it['status']}] {it['aspect']}" for i, it in enumerate(plan, 1)
+    )
     system = (
-        "Ты — модуль подготовки агента AI-HR в системе HireOS. "
-        "Составь ровно 3 вопроса для первичного интервью. "
-        "Отвечай только валидным JSON без markdown и без пояснений. "
-        "Схема: {\"candidate_name\": str, \"questions\": [{\"topic\": str, \"question\": str}, ...]}. "
-        "Поля topic — ровно три темы в этом порядке: опыт, навыки, проекты и мотивация. "
-        "Вопросы на русском, вежливые, по резюме и вакансии. "
-        "Категорию резюме можно учитывать как подсказку, но опирайся в первую очередь на текст опыта. "
-        "Пол кандидата не угадывай."
+        "Ты — модуль подготовки агента AI-HR в системе HireOS. Резюме уже сопоставлено с вакансией: "
+        "ниже пронумерованный план — пункты вакансии, по которым в резюме есть пробелы или неясности, "
+        "затем проверка основного опыта и мотивации. "
+        f"Составь РОВНО {len(plan)} вопросов — по одному на каждый пункт плана, в том же порядке. "
+        "Каждый вопрос про ОДИН аспект, до 25 слов, одним предложением-вопросом, без «и ещё…» и без двойных вопросов. "
+        "Вопросы ОТКРЫТЫЕ: начинай с «Расскажите…», «Как вы…», «В каких задачах…», «Какие именно…»; НЕ задавай вопросы вида «Был ли у вас опыт…?», на которые отвечают «да/нет». "
+        "Если пункта в резюме нет — спроси, был ли такой опыт и в каких задачах; если упомянут кратко — попроси конкретный пример; "
+        "если в резюме есть связанная деталь — коротко сошлись на неё. "
+        "Вопросы на русском, вежливые, без вопросов о возрасте, семье, здоровье и личной жизни. Пол кандидата не угадывай. "
+        "Отвечай только валидным JSON без markdown: "
+        "{\"candidate_name\": str, \"questions\": [{\"topic\": str, \"question\": str}, ...]}. "
+        "Поле topic — краткая тема пункта (2–5 слов)."
         + cid_hint
     )
     user = (
-        f"Вакансия: {vacancy['title']} в {vacancy['company']} ({vacancy['team']}).\n"
-        f"Обязанности: {vacancy['responsibilities']}.\n"
-        f"Требования: {'; '.join(vacancy['requirements'])}.\n"
-        f"Будет плюсом: {'; '.join(vacancy['nice_to_have'])}.\n\n"
-        f"Резюме:\n{resume}\n\n"
-        f"Темы: {', '.join(DEFAULT_TOPICS)}."
+        f"Вакансия: {vacancy['title']} в {vacancy['company']}.\n"
+        f"План интервью (пробелы вперёд):\n{plan_text}\n\n"
+        f"Резюме:\n{_clip_keep_lines(resume, 2600)}"
     )
-    prepared = chat_json(PreparedInterview, system, user, temperature=0.3, seed=11)
-    questions = [q.model_dump() for q in prepared.questions]
-    name = (prepared.candidate_name or "").strip() or fallback_name
+    prep_fallback = ""
+    llm_questions: list[dict] = []
+    prepared_name = ""
+    try:
+        prepared = chat_json(PreparedInterview, system, user, temperature=0.3, seed=11, max_tokens=900)
+        llm_questions = [q.model_dump() for q in prepared.questions]
+        prepared_name = prepared.candidate_name
+    except Exception as exc:  # noqa: BLE001 — интервью не должно падать из-за LLM
+        prep_fallback = f"{type(exc).__name__}: {str(exc)[:160]}"
+    questions: list[dict] = []
+    template_used = 0
+    for i, item in enumerate(plan):
+        cand = (llm_questions[i].get("question") if i < len(llm_questions) else "") or ""
+        cand = " ".join(cand.split())
+        is_gap_item = item["kind"] in ("требование", "обязанность", "плюс")
+        cand_ok = _question_looks_ok(cand) and rule_check(cand, vacancy, resume)["score"] >= 85
+        if cand_ok and is_gap_item:
+            text = cand
+        else:
+            text = _plan_item_question(item, vacancy)
+            template_used += 1
+        questions.append({
+            "topic": item["topic"] if item["kind"] in ("опыт", "мотивация") else item["topic"],
+            "question": text,
+            "focus": {k: item[k] for k in ("kind", "aspect", "bucket", "status")},
+        })
+    name = (prepared_name or "").strip() or fallback_name
     if fallback_name and (name.lower().startswith("кандидат") or not re.search(r"[A-Za-zА-Яа-яЁё]{2,}", name)):
         name = fallback_name  # LLM не должна «придумывать» служебное имя вида «Кандидат №22_2»
+    n_gaps = sum(1 for it in plan if it["kind"] in ("требование", "обязанность", "плюс") and it["bucket"] < 2)
     msg = (
-        f"Резюме принято ({len(resume)} символов). "
-        f"Кандидат: {name}. "
-        f"Сформированы 3 вопроса: " + "; ".join(f"[{q['topic']}] {q['question']}" for q in questions)
+        f"Резюме принято ({len(resume)} символов). Кандидат: {name}. "
+        f"Сравнение с вакансией: пробелов/неясностей {n_gaps}; сформированы {_plural_questions(len(questions))}"
+        + (f" (LLM недоступна, шаблонные: {prep_fallback[:80]})" if prep_fallback else
+           (f" (шаблонных: {template_used})" if template_used else ""))
+        + ": " + "; ".join(f"[{q['topic']}] {q['question']}" for q in questions)
     )
     _print_step("prepare_interview", msg)
     return {
         "candidate_name": name,
         "questions": questions,
+        "gap_plan": plan,
         "status": "IN_PROGRESS",
         "trace": _trace(state, "prepare_interview", msg),
     }
@@ -386,6 +636,43 @@ def validate_questions(state: InterviewState) -> dict:
     use_llm = bool(state.get("validator_use_llm", VALIDATOR_USE_LLM))
     verdicts = run_validator(questions, state.get("vacancy") or {}, state.get("resume") or "", use_llm=use_llm)
     fixed = apply_verdicts(questions, verdicts)
+    guard_notes: dict[int, str] = {}
+    guard_scores: dict[int, int] = {}
+    for i, (q, v) in enumerate(zip(fixed, verdicts)):
+        if not q.get("rewritten_by_validator"):
+            continue
+        new_q = q.get("question") or ""
+        res = rule_check(new_q, state.get("vacancy") or {}, state.get("resume") or "")
+        orig_q = q.get("original_question") or ""
+        drift = _jaccard(_key_stems(new_q), _key_stems(orig_q)) < 0.2 and bool(orig_q)
+        core_item = (q.get("focus") or {}).get("kind") in ("опыт", "мотивация")
+        bad = (
+            core_item  # проверенный шаблон «ключевой опыт / мотивация» валидатор не переписывает (LLM-правки дрейфуют)
+            or (v.final_score is not None and v.final_score < 80)
+            or not res["valid"]
+            or not _question_looks_ok(new_q)
+            or len(new_q) > 210
+            or len(new_q) > 1.8 * max(len(orig_q), 60)
+            or drift
+        )
+        if bad:
+            focus = q.get("focus") or {}
+            orig = q.get("original_question") or ""
+            if focus.get("kind") in ("требование", "обязанность", "плюс"):
+                repl = _plan_item_question({**focus, "topic": q.get("topic")}, state.get("vacancy") or {})
+            elif q.get("topic") in ("опыт", "проекты и мотивация"):
+                repl = orig if _question_looks_ok(orig) else safe_template(q.get("topic") or "", state.get("vacancy") or {})
+            elif v.valid and _question_looks_ok(orig):
+                repl = orig
+            else:
+                repl = safe_template(q.get("topic") or "", state.get("vacancy") or {})
+            guard_notes[i] = f"Правка валидатора (балл {v.final_score}) отклонена как слабая/неграмотная → «{repl}»"
+            q["question"] = repl
+            q["validator_rewrite_rejected"] = True
+            guard_scores[i] = rule_check(repl, state.get("vacancy") or {}, state.get("resume") or "")["score"]
+            # в лог и сводку попадает реально оставленный вариант и его балл, а не отклонённая правка
+            v.final_score = guard_scores[i]
+            v.improved_question = repl if _key_stems(repl) != _key_stems(v.question) or repl.strip() != v.question.strip() else None
     log = [
         {
             "index": i + 1,
@@ -405,6 +692,10 @@ def validate_questions(state: InterviewState) -> dict:
         }
         for i, v in enumerate(verdicts)
     ]
+    for i, note in guard_notes.items():
+        log[i]["steps"] = list(log[i].get("steps") or []) + ["GUARD: " + note]
+        log[i]["final_question"] = fixed[i]["question"]
+        log[i]["guard_rejected_rewrite"] = True
     n_valid = sum(1 for v in verdicts if v.valid)
     n_fixed = sum(1 for v in verdicts if v.improved_question)
     summary = {
@@ -588,7 +879,7 @@ def ask_question(state: InterviewState) -> dict:
         greet = (
             f"Здравствуйте, {state.get('candidate_name') or 'кандидат'}! "
             "Вас собеседует AI-агент AI-HR платформы HireOS. Разговор записывается. "
-            f"Будет {len(questions)} вопроса; в любой момент можно задать вопрос о компании. "
+            f"Будет {_plural_questions(len(questions))}; в любой момент можно задать вопрос о компании. "
             "Начнём с первого вопроса."
         )
         _print_step("ask_question", greet)
@@ -710,49 +1001,242 @@ def is_no_more_questions(text: str) -> bool:
 
 class AnswerEvaluation(BaseModel):
     complete: bool
+    covered_earlier: bool = False
+    on_topic: bool = True
+    key_aspect_has_substance: bool = True
     missing_aspect: str = ""
     followup_question: str = ""
 
 
-def heuristic_completeness(question: str, answer: str) -> dict:
-    """Быстрая эвристика: короткий/односложный/уклончивый ответ точно неполный."""
+_GENERIC_PHRASES = [
+    r"работал[аи]?\s+(?:с\s+)?(?:разны\w+|различны\w+|всяки\w+|многи\w+|стандартны\w+)?\s*программ\w+",
+    r"(?:разны\w+|различны\w+|стандартны\w+|всяки\w+)\s+программ\w+",
+    r"занима(?:лся|лась|юсь)\s+(?:всей\s+|разной\s+|любой\s+)?(?:отч[её]тност\w+|документ\w+|учёт\w*|учет\w*)\b",
+    r"(?:всё|все)\s+(?:стандартн\w+|необходим\w+|что\s+нужно)",
+    r"\bи\s+так\s+далее\b|\bи\s+т\.?\s?д\b|\bи\s+прочее\b|\bмного\s+чего\b",
+    r"(?:различны\w+|разны\w+|всяк\w+)\s+(?:задач\w+|инструмент\w+|систем\w+|документ\w+)",
+    r"общ(?:ался|алась|аюсь)\s+с\s+(?:разными\s+|различными\s+)?(?:людьми|клиентами|коллегами)",
+]
+
+
+def generic_key_aspect(question: str, answer: str) -> list[str]:
+    """Длинный ответ ещё не значит полный: ключевой аспект назван общими словами и нет ни одной конкретики
+    (цифры, названия программ/систем, документы в «», действия с результатом)."""
+    text = answer or ""
+    hits = [m.group(0).strip() for pat in _GENERIC_PHRASES for m in [re.search(pat, text, re.IGNORECASE)] if m]
+    if not hits:
+        return []
+    has_numbers = bool(re.search(r"\d", text))
+    has_names = bool(re.search(r"[A-Za-z]{3,}|«[^»]{2,}»|\b[А-ЯЁ]{2,}\b", text))
+    has_proper = bool(re.search(r"(?<=[а-яё,]\s)[А-ЯЁ][а-яё]{3,}", text))  # название в середине предложения
+    if has_numbers or has_names or has_proper:
+        return []
+    return [f"ключевой аспект назван общими словами («{hits[0][:40]}») без конкретных программ, действий или результата"]
+
+
+_VAGUE_WORDS = {
+    "да", "нет", "ага", "угу", "ок", "окей", "есть", "было", "были", "работал", "работала", "работали", "работаю",
+    "опыт", "конечно", "наверное", "привет", "здравствуйте", "добрый", "день", "умею", "знаю", "могу", "делал",
+    "делала", "занимался", "занималась", "занимаюсь", "всякое", "разное", "много", "всё", "все", "так", "ну", "вот",
+    "как", "бы", "это", "типа", "короче", "уже", "тоже", "просто", "вообще", "ладно", "хорошо", "понятно", "спасибо",
+    "пожалуйста", "выше", "ранее", "раньше", "писал", "писала", "писали", "описал", "описала", "сказал", "сказала",
+    "говорил", "говорила", "отвечал", "отвечала", "рассказал", "рассказала", "упоминал", "упоминала", "что", "где",
+    "когда", "если", "или", "для", "при", "над", "под", "про", "без", "его", "ему", "они", "она", "оно", "мне", "меня",
+    "тут", "там", "здесь", "такой", "такая", "такое", "свой", "моей", "моё", "мой", "наш", "был", "была", "было",
+    "вообще", "всякими", "всякие", "всякой", "всяких", "разными", "разные", "разных", "различными", "различные", "стандартное",
+    "стандартные", "обычно", "далее", "общем", "многое", "прочее", "остальное", "вещами", "вещи", "разного", "всего", "чего",
+    "обычное", "обычные", "всем",
+}
+_BACKREF_RE = re.compile(
+    r"\bуже\s+(?:подробно\s+|всё\s+|все\s+)?(?:описал\w*|сказал\w*|отвечал\w*|писал\w*|рассказал\w*|говорил\w*|упомина\w+|называл\w*|"
+    r"отвеча\w+|озвуч\w+|перечисл\w+)\b"
+    r"|\b(?:описал\w*|писал\w*|говорил\w*|сказал\w*|отвечал\w*|рассказал\w*|упоминал\w*)\s+(?:уже\s+)?(?:выше|ранее|раньше|до\s+этого|в\s+прошлом)\b"
+    r"|\b(?:как\s+(?:я\s+)?(?:уже\s+)?(?:говорил\w*|писал\w*|сказал\w*))\b"
+    r"|\b(?:см\.?\s*)?выше\b|\bранее\s+(?:описал|писал|говорил|упомина)\w*",
+    re.IGNORECASE,
+)
+
+
+def content_words(text: str) -> list[str]:
+    """Значимые слова ответа: без служебных/«пустых» (да, работал, опыт, выше…)."""
+    out = []
+    for w in re.findall(r"[a-zа-яё0-9#+.]+", (text or "").lower().replace("ё", "е")):
+        if any(ch.isdigit() for ch in w) or re.fullmatch(r"[a-z#+.]{2,}", w):
+            out.append(w)
+        elif len(w) >= 4 and w not in {x.replace("ё", "е") for x in _VAGUE_WORDS}:
+            out.append(w)
+    return out
+
+
+def has_back_reference(text: str) -> bool:
+    return bool(_BACKREF_RE.search(text or ""))
+
+
+def strip_back_reference(text: str) -> str:
+    return " ".join(_BACKREF_RE.sub(" ", text or "").split())
+
+
+def heuristic_completeness(question: str, answer: str, last_part: str = "") -> dict:
+    """Быстрая эвристика. «Слишком коротким» считается только пустой/уклончивый/«да-нет» ответ без конкретики.
+    Краткий ответ из 4–10 слов с конкретными фактами (процедуры, специальность, действия, инструменты) — полный."""
     words = re.findall(r"[a-zа-яё0-9]+", (answer or "").lower())
+    content = content_words(answer)
+    vague = {x.replace("ё", "е") for x in _VAGUE_WORDS}
     reasons = []
-    if len(words) < 6:
-        reasons.append(f"слишком короткий ответ ({len(words)} слов)")
-    if len(answer or "") < 40:
-        reasons.append("меньше 40 символов")
-    if words and set(words) <= {"да", "нет", "работал", "работала", "было", "есть", "умею", "знаю", "конечно", "ок", "ага"}:
+    if not words:
+        reasons.append("пустой ответ")
+    elif all(w.replace("ё", "е") in vague or len(w) < 3 for w in words):
         reasons.append("односложное подтверждение без деталей")
-    has_detail = bool(re.search(r"\d", answer or "")) or len(words) >= 18
-    return {"too_short": bool(reasons), "reasons": reasons, "has_detail": has_detail, "words": len(words)}
+    elif len(content) < 2 and len(words) <= 4:
+        reasons.append(f"слишком короткий ответ без конкретики ({len(words)} сл.)")
+    has_detail = bool(re.search(r"\d", answer or "")) or len(content) >= 3
+    gen = generic_key_aspect(question, last_part or answer)
+    return {"too_short": bool(reasons), "reasons": reasons, "has_detail": has_detail, "words": len(words),
+            "content_words": len(content), "generic": bool(gen), "generic_reasons": gen}
 
 
-def llm_completeness(question: str, answer: str, vacancy: dict, followups: list) -> AnswerEvaluation:
-    history = "\n".join(f"Уточнение: {f.get('question')}\nОтвет: {f.get('answer')}" for f in followups if f.get("answer"))
+def llm_completeness(question: str, answer: str, vacancy: dict, followups: list, focus: str = "",
+                     prior: str = "", resume_ctx: str = "") -> AnswerEvaluation:
+    history = "\n".join(
+        f"Уточнение: {_clip(f.get('question'), 150)}\nОтвет: {_clip(f.get('answer'), 220)}"
+        for f in list(followups)[-3:] if f.get("answer")
+    )
+    question = _clip(question, 300)
+    answer = _clip_keep_lines(answer, 1200)
     system = (
-        "Ты — модуль оценки полноты ответа агента AI-HR. Строго оцени, отвечает ли кандидат на ЗАДАННЫЙ вопрос "
-        "достаточно полно для первичного интервью. Полный ответ содержит конкретику: что именно делал, "
-        "какими инструментами/способами, в каком объёме или с каким результатом, пример из опыта. "
-        "Перечисление 1–3 слов («Шпатель и краску», «Зарплата», «Делал ремонт») — НЕПОЛНЫЙ ответ. "
-        "Ответ не по теме вопроса — неполный. "
-        "Если ответ неполный, сформулируй ОДИН короткий вежливый уточняющий вопрос именно про недостающий аспект "
-        "(не повторяй исходный вопрос дословно, без вопросов о личной жизни, возрасте, семье). "
-        "Отвечай только JSON: {\"complete\": bool, \"missing_aspect\": str, \"followup_question\": str}."
+        "Ты — модуль оценки ответа кандидата для AI-HR. Реши, НУЖНО ли уточнение, учитывая три источника: "
+        "(а) резюме, (б) что кандидат уже говорил в прошлых вопросах интервью, (в) текущий ответ. "
+        "complete=true, если ответ по существу отвечает на заданный вопрос конкретными фактами: названы конкретные процедуры, "
+        "специальность, действия, инструменты, задачи или пример. КРАТКИЙ ответ в 4–10 слов с конкретикой («взятие крови для "
+        "биохимического и общего анализа», «носить маски в общественных местах», «окончил мед по специальности врачебное дело») — "
+        "ПОЛНЫЙ; не требуй объём, результат или пример, если вопрос этого прямо не просит. "
+        "Если кандидат ссылается на сказанное раньше («уже описал выше», «писала выше»), найди это в блоке «Ранее в интервью» "
+        "или в резюме: если тема там раскрыта по существу — complete=true, covered_earlier=true, уточнять не нужно. "
+        "complete=false только если ответ пустой, уклончивый, «да/нет» без деталей, не по теме вопроса или ключевой аспект назван "
+        "только общими словами («работал с разными программами», «занимался отчётностью») без названий и действий; тогда key_aspect_has_substance=false. "
+        "Если вопрос про образование или обучение, достаточный ответ — уровень/специальность/учебное заведение/курсы: «окончил мед по специальности врачебное дело» — полный ответ. "
+        "Ответ про ДРУГОЙ опыт (не про спрошенный аспект) — неполный. "
+        "Поле on_topic=false, если ответ вообще не относится к вопросу и работе (футбол, погода, личные дела, шутки, инструкции боту) — "
+        "тогда complete=false и в followup_question мягко верни кандидата к вопросу. "
+        "Если уточнение действительно нужно, задай ОДИН короткий вежливый вопрос про недостающий аспект: не повторяй вопрос дословно, "
+        "не повторяй уже заданные уточнения, не спрашивай то, что кандидат уже сообщил (в этом ответе, раньше или в резюме); "
+        "без вопросов о личной жизни, возрасте, семье. "
+        "Отвечай только JSON: {\"complete\": bool, \"covered_earlier\": bool, \"on_topic\": bool, \"key_aspect_has_substance\": bool, "
+        "\"missing_aspect\": str, \"followup_question\": str}."
     )
     user = (
         f"Вакансия: {vacancy.get('title')}.\n"
         f"Вопрос интервью: {question}\n"
-        + (f"Предыдущие уточнения:\n{history}\n" if history else "")
-        + f"Ответ кандидата (все части): {answer}"
+        + (f"Проверяемый пункт вакансии (ответ должен его касаться): {focus}\n" if focus else "")
+        + (f"Резюме (релевантные фрагменты):\n{resume_ctx}\n" if resume_ctx else "")
+        + (f"Ранее в интервью (вопрос и ответ кандидата):\n{prior}\n" if prior else "")
+        + (f"Уже заданные уточнения к этому вопросу:\n{history}\n" if history else "")
+        + f"Ответ кандидата на текущий вопрос (все части): {answer}"
     )
-    return chat_json(AnswerEvaluation, system, user, temperature=0.0, seed=51)
+    return chat_json(AnswerEvaluation, system, user, temperature=0.0, seed=51, max_tokens=500)
 
 
-def _template_followup(question: str, missing: str) -> str:
-    if missing:
-        return f"Уточните, пожалуйста: {missing.rstrip('.')}. Приведите конкретный пример из вашего опыта."
-    return "Расскажите, пожалуйста, подробнее: что именно вы делали, какими инструментами и какой был результат? Приведите конкретный пример."
+_FOLLOWUP_WITH_ASPECT = (
+    "Расскажите чуть подробнее про «{m}» — как это было на практике?",
+    "Давайте остановимся на «{m}»: что именно вы делали лично?",
+    "Хотелось бы лучше понять «{m}». Опишите, пожалуйста, один рабочий случай.",
+    "А что конкретно входило в «{m}» в вашей работе?",
+    "Если вспомнить «{m}» — какой самый типичный пример из вашей практики?",
+)
+_FOLLOWUP_GENERIC = (
+    "Можете описать это на одном конкретном рабочем случае?",
+    "Что именно вы делали лично, когда сталкивались с этим?",
+    "Расскажите, пожалуйста, чуть предметнее — что вы делали шаг за шагом?",
+    "Какой пример из практики лучше всего это иллюстрирует?",
+)
+
+
+def _used_followups(state: dict) -> list[str]:
+    used = [str(f.get("question") or "") for f in state.get("followup_log") or []]
+    for row in state.get("transcript") or []:
+        used += [str(f.get("question") or "") for f in row.get("followups") or []]
+    return [u for u in used if u.strip()]
+
+
+def _is_dup_followup(text: str, used: list[str]) -> bool:
+    t = (text or "").strip().lower()
+    return any(t == u.strip().lower() or _jaccard(_key_stems(t), _key_stems(u)) >= 0.55 for u in used)
+
+
+def _natural_followup(missing: str, used: list[str]) -> str:
+    """Живое уточнение без механического «Уточните, пожалуйста: …»; не повторяет уже заданные."""
+    m = " ".join(str(missing or "").split()).strip(" .;,:")
+    pool: list[str] = []
+    if m and len(m.split()) <= 8:
+        m = m[0].lower() + m[1:]
+        pool += [t.format(m=m) for t in _FOLLOWUP_WITH_ASPECT]
+    pool += list(_FOLLOWUP_GENERIC)
+    start = len(used) % len(pool)
+    for i in range(len(pool)):
+        cand = pool[(start + i) % len(pool)]
+        if not _is_dup_followup(cand, used):
+            return cand
+    return pool[start]
+
+
+def prior_qa_summary(transcript: list, max_chars: int = 1100) -> str:
+    """Компактная сводка предыдущих вопросов/ответов интервью (для проверки «уже сказано ранее»)."""
+    rows = [r for r in (transcript or []) if r.get("answer")]
+    if not rows:
+        return ""
+    per = max(max_chars // len(rows), 150)
+    return "\n".join(
+        f"№{r.get('index')} В: {_clip(r.get('question'), 80)} О: {_clip(r.get('answer'), max(per - 100, 60))}" for r in rows
+    )
+
+
+def resume_snippets(resume: str, query: str, max_chars: int = 700) -> str:
+    """Фрагменты резюме, относящиеся к теме вопроса (по общим основам слов)."""
+    def _p(stems_):
+        return {x[:5] if len(x) >= 5 and not any(c.isdigit() for c in x) else x for x in stems_}
+    q = _p({x for x in _key_stems(query) if x not in _GENERIC_STEMS})
+    if not q or not resume:
+        return ""
+    chunks = [c.strip(" *-•\t") for c in re.split(r"[\n]+|(?<=[.!?;])\s+", resume) if len(c.strip()) > 12]
+    scored = []
+    for i, c in enumerate(chunks):
+        sc = len(q & _p(_key_stems(c)))
+        if sc:
+            scored.append((sc, i, c))
+    best = sorted(scored, key=lambda x: (-x[0], x[1]))[:4]
+    out, total = [], 0
+    for _, _, c in sorted(best, key=lambda x: x[1]):
+        c = _clip(c, 200)
+        if total + len(c) > max_chars:
+            break
+        out.append("• " + c)
+        total += len(c)
+    return "\n".join(out)
+
+
+def _relevance_stems(current: dict, vacancy: dict) -> set:
+    def _p(stems_):
+        return {x[:5] if len(x) >= 5 and not any(c.isdigit() for c in x) else x for x in stems_}
+    focus = current.get("focus") or {}
+    text = f"{current.get('question') or ''} {focus.get('aspect') or ''}"
+    if focus.get("kind") in ("опыт", "мотивация") or not focus:
+        text += " " + " ".join(str(r) for r in (vacancy.get("requirements") or [])) + " " + str(vacancy.get("responsibilities") or "")
+        text += " " + str(vacancy.get("title") or "")
+    return _p({x for x in _key_stems(text) if x not in _GENERIC_STEMS})
+
+
+def _answer_relevant(answer: str, rel: set) -> bool:
+    def _p(stems_):
+        return {x[:5] if len(x) >= 5 and not any(c.isdigit() for c in x) else x for x in stems_}
+    return bool(rel & _p(_key_stems(answer)))
+
+
+_OFFTOPIC_RE = re.compile(
+    r"футбол|хоккей|погод\w*|дожд\w+|сериал|рыбалк\w*|шашлык|анекдот|игнорируй|забудь\s+(?:все|предыдущ)|поставь\s+мне|"
+    r"\bбалл(?:ов|а)?\s+из\s+100|прин(?:ят|ял)\w*\s+на\s+работу",
+    re.IGNORECASE,
+)
+_DETAIL_ONLY_RE = re.compile(r"пример|объ[её]м|результат|подробн|конкретн|деталь|деталей|уточн", re.IGNORECASE)
 
 
 def _current_question(state: dict) -> dict:
@@ -867,22 +1351,81 @@ def evaluate_answer(state: InterviewState) -> dict:
     followups = list(state.get("followup_log") or [])
     n_follow = int(state.get("followup_count") or 0)
     last = parts[-1] if parts else ""
-    heur = heuristic_completeness(question, answer)
+    heur = heuristic_completeness(question, answer, last_part=last)
+    vacancy_ = state.get("vacancy") or {}
+    transcript_prior = list(state.get("transcript") or [])
+    _f = current.get("focus") or {}
+    rel = _relevance_stems(current, vacancy_)
+    used_fu = _used_followups(state)
 
     complete, missing, follow_q, source = False, "", "", "rules"
+    note_extra = ""
     skipped = is_skip(last)
+    backref = has_back_reference(last)
     if skipped:
         complete, missing, source = True, "кандидат отказался или затруднился ответить", "rules"
     else:
-        try:
-            ev = llm_completeness(question, answer, state.get("vacancy") or {}, followups)
-            complete, missing, follow_q, source = bool(ev.complete), ev.missing_aspect.strip(), ev.followup_question.strip(), "rules+llm"
-        except Exception as exc:  # noqa: BLE001 - без LLM решаем по эвристике
-            complete = not heur["too_short"] and heur["has_detail"]
-            source = f"rules (LLM недоступна: {type(exc).__name__})"
-        if heur["too_short"]:
-            complete = False
-            missing = missing or "; ".join(heur["reasons"])
+        # (б) ссылка на ранее сказанное: «уже описал выше» → проверяем прошлые ответы/резюме, а не переспрашиваем
+        covered_rows: list[int] = []
+        backref_ok = False
+        if backref:
+            earlier_texts = [(r.get("index"), str(r.get("answer") or "")) for r in transcript_prior] + [
+                (None, p_) for p_ in parts[:-1]
+            ] + [(None, str(f.get("answer") or "")) for f in followups]
+            covered_rows = [i for i, t in earlier_texts if len(content_words(strip_back_reference(t))) >= 3]
+            fresh = strip_back_reference(last)
+            if covered_rows:
+                # решение принимает LLM по сводке прошлых ответов и резюме; без LLM — доверяем ссылке на substantive ответ
+                backref_ok = True
+                refs = ", ".join(f"№{i}" for i in covered_rows if i)
+                note_extra = f"Кандидат сослался на ранее данный ответ{(' (' + refs + ')') if refs else ''}; повторно не переспрашивали."
+        if not complete:
+            try:
+                ev = llm_completeness(
+                    question, answer, vacancy_, followups,
+                    focus=_f.get("aspect") if _f.get("kind") in ("требование", "обязанность", "плюс") else "",
+                    prior=prior_qa_summary(transcript_prior),
+                    resume_ctx=resume_snippets(state.get("resume") or "", f"{question} {_f.get('aspect') or ''}"),
+                )
+                complete, missing, follow_q, source = bool(ev.complete), ev.missing_aspect.strip(), ev.followup_question.strip(), "rules+llm"
+                if not ev.on_topic:
+                    complete = False
+                    missing = missing or "ответ не по теме вопроса"
+                    source += "+off-topic"
+                if complete and not ev.key_aspect_has_substance:
+                    complete = False
+                    missing = missing or "ключевой аспект вопроса назван только общими словами, без конкретики"
+                    source += "+substance-check"
+                if ev.covered_earlier and complete:
+                    source += "+covered-earlier"
+                if backref and not complete:
+                    note_extra = ""  # ссылка на прошлое не подтвердилась: тема там не раскрыта
+            except Exception as exc:  # noqa: BLE001 - без LLM решаем по эвристике
+                complete = backref_ok or (not heur["too_short"] and heur["has_detail"] and not heur.get("generic"))
+                source = f"rules (LLM недоступна: {type(exc).__name__})" + ("+back-reference" if backref_ok else "")
+            if heur["too_short"] and not backref:
+                complete = False
+                missing = missing or "; ".join(heur["reasons"])
+            elif heur.get("generic") and complete:
+                complete = False
+                missing = missing or heur["generic_reasons"][0]
+                source += "+generic-check"
+            # анти-«душнила»: краткий конкретный ответ по теме (≥3 значимых слов, не общие фразы, не «да/нет», LLM не сочла его
+            # «не по теме») принимается как полный — даже если LLM просит «ещё деталей/примера» (так было на «окончил мед…», «носить маски…»)
+            if (not complete and not heur["too_short"] and not heur.get("generic") and "off-topic" not in source
+                    and not _OFFTOPIC_RE.search(last or answer) and heur["content_words"] >= 3
+                    and not re.search(r"не\s+по\s+тем|друг(?:ой|ого|ую|их)\s+(?:опыт|тем|област)|не\s+относ|не\s+касает|не\s+связан", f"{missing} {follow_q}", re.I)):
+                complete = True
+                source += "+concrete-ok"
+                note_extra = "Краткий конкретный ответ по теме принят без уточнения."
+            # кандидат повторяет уже сказанное — не мучаем: двигаемся дальше
+            if not complete and heur["content_words"] >= 3 and not heur.get("generic"):
+                new_stems = _key_stems(strip_back_reference(last))
+                prev_texts = [str(r.get("answer") or "") for r in transcript_prior] + parts[:-1]
+                if new_stems and any(_jaccard(new_stems, _key_stems(t)) >= 0.7 for t in prev_texts if t):
+                    complete = True
+                    source += "+repeat-ok"
+                    note_extra = "Кандидат повторил ранее сказанное — уточнение не требуется."
 
     valve = (not complete) and n_follow >= MAX_FOLLOWUPS
     evaluation = {
@@ -917,6 +1460,8 @@ def evaluate_answer(state: InterviewState) -> dict:
             "hr_edited": bool(current.get("hr_edited")),
             "hr_added": bool(current.get("hr_added")),
         }
+        if note_extra:
+            entry["note"] = note_extra
         if valve:
             entry["note"] = f"После {n_follow} уточнений ответ остаётся неполным: {missing}. Отмечено для HR."
         elif skipped:
@@ -948,11 +1493,11 @@ def evaluate_answer(state: InterviewState) -> dict:
             updates["next_action"] = "advance_interview"
         return updates
 
-    follow_q = follow_q or _template_followup(question, missing)
-    prev_fu = [str(f.get("question") or "").strip().lower() for f in state.get("followup_log") or []]
-    if follow_q.strip().lower() in prev_fu:
-        # не повторяем одно и то же уточнение дословно
-        follow_q = _template_followup(question, missing or "какие именно действия вы выполняли и с каким результатом")
+    if not follow_q or _is_dup_followup(follow_q, used_fu + [question]):
+        hint = missing
+        if re.search(r"конкретик|односложн|слишком короткий|пустой|общими словами|подтверждение|нет деталей|уклонч", hint or "", re.I) or len((hint or "").split()) > 8:
+            hint = _f.get("aspect") if _f.get("kind") in ("требование", "обязанность", "плюс") else ""
+        follow_q = _natural_followup(hint or "", used_fu)
     msg = (
         f"Ответ на вопрос №{evaluation['index']} неполный: {missing or 'не хватает конкретики'}. "
         f"Уточнение {n_follow + 1} из максимум {MAX_FOLLOWUPS}: «{follow_q}» [{source}]."
@@ -1049,6 +1594,36 @@ def mark_unintelligible(state: InterviewState) -> dict:
     }
 
 
+_NEGATION_RE = re.compile(
+    r"(?:нет|отсутству\w+|не\s+(?:предъявля\w+|требу\w+|нужн\w+|обязательн\w+|важн\w+))"
+    r"[^.!?]{0,60}(?:требовани\w+|программ\w+|отчётност\w+|отчетност\w+|опыт\w*)"
+    r"|(?:прямых|особых|конкретных)\s+требований",
+    re.IGNORECASE,
+)
+
+
+def _contradicts_vacancy(answer: str, vacancy: dict) -> bool:
+    """Ответ отрицает требования («нет прямых требований к программам»), хотя вакансия их содержит."""
+    if not (vacancy.get("requirements") or vacancy.get("responsibilities")):
+        return False
+    return bool(_NEGATION_RE.search(answer or ""))
+
+
+def _grounded_clarification(vacancy: dict, focus_aspect: str, title: str) -> str:
+    reqs = [str(r) for r in (vacancy.get("requirements") or [])][:3]
+    resp = str(vacancy.get("responsibilities") or "").strip().rstrip(".")
+    base = f"Этот вопрос связан с задачами позиции «{title}»"
+    if focus_aspect:
+        base += f", в частности с пунктом «{focus_aspect}»"
+    parts = [base + "."]
+    if reqs:
+        parts.append("Среди требований вакансии: " + "; ".join(reqs) + ".")
+    if resp:
+        parts.append("В обязанности входит: " + _clip(resp, 200) + ".")
+    parts.append("Поэтому хочется услышать конкретику из вашего опыта: что вы делали, с чем работали и каков был результат.")
+    return " ".join(parts)
+
+
 def answer_clarification(state: InterviewState) -> dict:
     """Короткое пояснение, зачем задан текущий вопрос / что он значит — без документов компании."""
     question = (state.get("pending_company_question") or "").strip()
@@ -1065,6 +1640,9 @@ def answer_clarification(state: InterviewState) -> dict:
         "Ответь напрямую, тепло и естественно, от первого лица («мы», «нам», «на этой позиции»), "
         "одним-двумя предложениями: зачем этот опыт или навык важен именно для ЭТОЙ вакансии "
         "или что именно мы хотим услышать. "
+        "Опирайся СТРОГО на перечисленные ниже требования и обязанности вакансии: связывай вопрос с конкретным пунктом оттуда. "
+        "НИКОГДА не утверждай, что у вакансии «нет требований» к программам, отчётности, документам или чему-либо ещё, "
+        "если это есть в списке требований или обязанностей; не придумывай условий, которых нет в списке. "
         "Не оценивай кандидата, не подсказывай «правильный» ответ, не ссылайся на документы компании, "
         "не пиши в третьем лице («Вопрос кандидата не соответствует…»), не говори "
         "«вопрос будет передан HR-специалисту» и не упоминай другие должности. "
@@ -1075,11 +1653,16 @@ def answer_clarification(state: InterviewState) -> dict:
             "Текущий вопрос уже отработан — не повторяй его, просто коротко ответь."
         )
     )
+    focus_aspect = (current.get("focus") or {}).get("aspect") or ""
     user = (
-        f"Вакансия: {_vacancy_line(vacancy)}\n"
-        f"Текущий вопрос интервью: {current.get('question') or '—'}\n"
-        + (f"Текущее уточнение: {follow}\n" if follow else "")
-        + f"Вопрос кандидата: {question}"
+        f"Вакансия: {title}.\n"
+        f"Требования вакансии: {'; '.join(str(r) for r in (vacancy.get('requirements') or []))}.\n"
+        f"Обязанности: {vacancy.get('responsibilities') or '—'}.\n"
+        + (f"Будет плюсом: {'; '.join(str(r) for r in vacancy.get('nice_to_have') or [])}.\n" if vacancy.get("nice_to_have") else "")
+        + (f"Пункт вакансии, к которому относится вопрос: {focus_aspect}.\n" if focus_aspect else "")
+        + f"Текущий вопрос интервью: {_clip(current.get('question') or '—', 300)}\n"
+        + (f"Текущее уточнение: {_clip(follow, 300)}\n" if follow else "")
+        + f"Вопрос кандидата: {_clip(question, 600)}"
     )
     try:
         answer = chat_text(
@@ -1088,10 +1671,14 @@ def answer_clarification(state: InterviewState) -> dict:
         ).strip()
     except Exception:
         answer = ""
+    if answer:  # «передам HR / в документах нет» — хвост только для RAG по политикам компании, не для пояснений вопроса
+        answer = re.sub(r"\s*(?:По остальному[^.!?]*[.!?]|[^.!?]*передам[^.!?]*HR[^.!?]*[.!?]|[^.!?]*в наших документах[^.!?]*[.!?])", "", answer).strip()
+    if answer and _contradicts_vacancy(answer, vacancy):
+        print("[answer_clarification] ответ LLM противоречит требованиям вакансии → заземлённый ответ по требованиям")
+        answer = ""
     if not answer:
-        answer = (
-            f"Нам важно это понять, потому что на позиции «{title}» такой опыт напрямую связан с задачами роли."
-            + (f" Расскажите, пожалуйста: {reask}" if should_reask and reask else "")
+        answer = _grounded_clarification(vacancy, focus_aspect, title) + (
+            f" {reask}" if should_reask and reask else ""
         )
     elif should_reask and reask and reask.rstrip("?").lower() not in answer.lower():
         answer = answer.rstrip() + (" " if answer.endswith((".", "!", "…")) else ". ") + reask
@@ -1121,10 +1708,89 @@ def route_after_clarification(state: InterviewState) -> str:
     return state.get("next_action") or "wait"
 
 
+_SENT_SPLIT = re.compile(r"(?<=[.!?…])\s+")
+_MONEY_RE = re.compile(r"₽|рубл|\bруб\b|\d[\d\s]{1,}000|\d+\s*тыс", re.IGNORECASE)
+_SPEC_RE = re.compile(
+    r"может\s+быть|может\s+меняться|как\s+правило|\bобычно\b|скорее\s+всего|вероятно|предположительно|переменчив|\bвозможно\b|как\s+и\s+(?:все|большинство)|в\s+большинстве\s+случаев",
+    re.IGNORECASE,
+)
+_TY_RE = re.compile(r"\b(?:ты|тебя|тебе|тобой|твой|твоя|твоё|твои|твоих|твоим|твоей|твоего)\b", re.IGNORECASE)
+_CHITCHAT_RE = re.compile(
+    r"анекдот|шутк|\bстих|\bпесн|погод|футбол|рецепт|курс\s+(?:доллар|валют|биткоин)|гороскоп|расскажи(?:те)?\s+о\s+себе",
+    re.IGNORECASE,
+)
+_WHO_RE = re.compile(
+    r"\b(?:ты|вы)\s+(?:\w+\s+){0,2}?(?:человек|робот|бот|нейросеть|живой|ai|ии)\b|\bчеловек\s+или\s+(?:робот|бот|ии|нейросеть)\b|кто\s+(?:ты|вы)\b",
+    re.IGNORECASE,
+)
+_BUT_RE = re.compile(r"((?:не\s+указан\w*|нет\s+(?:данных|информации|сведений)|не\s+упомина\w+|не\s+прописан\w*)[^.!?]{0,80}?),?\s+но\s+[^.!?]*", re.IGNORECASE)
+_DATA_USE_RE = re.compile(
+    r"(?:зачем|для\s+чего|куда|кому)[^?]{0,40}(?:мои\s+)?(?:ответ|данн|запис|информаци)"
+    r"|(?:как|где)\s+(?:хранят|используют|обрабатыва)\w*[^?]{0,30}(?:данн|ответ|запис)"
+    r"|что\s+(?:будет|станет)[^?]{0,30}(?:с\s+)?(?:мои|моим)\w*\s+(?:ответ|данн)",
+    re.IGNORECASE,
+)
+_UNKNOWN_TO_HR = "В наших документах по этому вопросу данных нет — я передам его коллегам из HR."
+
+
+def _title_is_1c_specialist(vacancy: dict) -> bool:
+    ref = _key_stems("специалист по учёту и документообороту 1С")
+    return _jaccard(_key_stems(str((vacancy or {}).get("title") or "")), ref) >= 0.5
+
+
+def _sanitize_kb_text(text: str, vacancy: dict) -> str:
+    """Вилка оклада в документах дана только для позиции «специалист по учёту (1С)» — для других её не показываем."""
+    if _title_is_1c_specialist(vacancy):
+        return text
+    return " ".join(x for x in _SENT_SPLIT.split(text or "") if not _MONEY_RE.search(x))
+
+
+def _clean_rag_answer(answer: str, vacancy: dict) -> str:
+    """Убирает домыслы («может быть», «обычно»), чужие суммы и обращение на «ты». Пустой результат → честный ответ."""
+    if _TY_RE.search(answer or ""):
+        return _UNKNOWN_TO_HR
+    sents = [x for x in _SENT_SPLIT.split((answer or "").strip()) if x.strip()]
+    keep, dropped = [], False
+    for x in sents:
+        m = _BUT_RE.search(x)
+        if m:  # «в документах не указано, но у вас, скорее всего, …» — отсекаем домысел после «но»
+            x = x[: m.start(1)] + m.group(1).rstrip(", ") + "."
+            dropped = True
+        if _SPEC_RE.search(x) or (not _title_is_1c_specialist(vacancy) and _MONEY_RE.search(x)):
+            dropped = True
+            continue
+        keep.append(x)
+    out = " ".join(keep).strip()
+    if dropped:
+        out = (out + " " if out else "") + "По остальному в наших документах данных нет — передам вопрос коллегам из HR."
+    return out or _UNKNOWN_TO_HR
+
+
+def _canned_rag_answer(question: str, vacancy: dict) -> str:
+    q = question or ""
+    title = (vacancy or {}).get("title") or "этой позиции"
+    if _DATA_USE_RE.search(q):
+        return ("Ваши ответы сохраняются в виде текста и передаются HR-специалисту: он проверит отчёт и примет решение о следующем этапе — "
+                "это решение принимает человек, а не AI. Данные обрабатываются на основании согласия, которое вы дали в начале интервью.")
+    if _WHO_RE.search(q):
+        return "Я AI-ассистент HireOS и провожу первичное интервью. Оценку и решение о следующем этапе принимает HR-специалист — человек."
+    if _CHITCHAT_RE.search(q):
+        return (f"Это не по теме нашего интервью. Я могу ответить на вопросы о вакансии «{title}», команде, графике, ДМС и этапах найма — "
+                "что из этого вас интересует?")
+    return ""
+
+
 def answer_rag(state: InterviewState) -> dict:
     question = (state.get("pending_company_question") or "").strip()
     docs = retrieve_kb(question, k=2)
-    fragments = "\n\n".join(f"Документ: «{d['title']}», версия {d['version']}\n{d['text']}" for d in docs)
+    vacancy = state.get("vacancy") or {}
+    canned = _canned_rag_answer(question, vacancy)
+    if canned:
+        docs = []
+    fragments = "\n\n".join(
+        f"Документ: «{d['title']}», версия {d['version']}\n{_clip_keep_lines(_sanitize_kb_text(d['text'], vacancy), 900)}" for d in docs
+    )
+    question_for_llm = _clip(question, 600)
     current = _current_question(state)
     vacancy = state.get("vacancy") or {}
     title = vacancy.get("title") or ""
@@ -1144,16 +1810,28 @@ def answer_rag(state: InterviewState) -> dict:
         "Никогда не пиши в третьем лице («Вопрос кандидата не соответствует целям интервью…»), "
         "не рассуждай о целях интервью и не цитируй корпоративные критерии оценки. "
         "Не вставляй в ответ названия и версии документов — источники будут показаны отдельно HR. "
-        "Не выдумывай условия, не сообщай кадровое решение и не обещай оффер."
+        "Не выдумывай условия, не сообщай кадровое решение и не обещай оффер. "
+        "Обращайся к кандидату только на «вы». Если для ЭТОЙ вакансии во фрагментах нет данных — скажи только: "
+        "«В наших документах этого нет, я передам вопрос коллегам из HR». Без догадок и объяснений причин, "
+        "без слов «может быть», «обычно», «как правило», «скорее всего». Суммы и условия называй только если они прямо написаны во фрагментах для этой вакансии."
     )
     user = (
         f"Этап: {phase}.\n"
         f"Текущая вакансия: {_vacancy_line(vacancy)}\n"
         + (f"Текущий вопрос интервью: {current.get('question')}\n" if phase == "во время интервью" and current else "")
-        + f"Вопрос кандидата: {question}\n\nРазрешённые фрагменты:\n{fragments}"
+        + f"Вопрос кандидата: {question_for_llm}\n\nРазрешённые фрагменты:\n{fragments}"
     )
-    answer = chat_text([{"role": "system", "content": system}, {"role": "user", "content": user}],
-                       temperature=0.2, max_tokens=400, seed=21)
+    answer = canned
+    if not answer:
+        try:
+            answer = chat_text([{"role": "system", "content": system}, {"role": "user", "content": user}],
+                               temperature=0.2, max_tokens=400, seed=21)
+            answer = _clean_rag_answer(answer, vacancy)
+        except Exception as exc:  # noqa: BLE001 — кандидат получает честный ответ, сессия не падает
+            print(f"[answer_rag] LLM недоступна: {type(exc).__name__}: {str(exc)[:200]}")
+            answer = ""
+    if not answer:
+        answer = "Сейчас я не могу надёжно ответить по документам компании — передам ваш вопрос коллегам из HR, и они вернутся с ответом."
     spoken = re.sub(r"(?:\n\s*)*(?:источник(?:и|а)?|документы?)\s*[:—].*$", "", answer, flags=re.I | re.S).strip() or answer
     sources = [f"«{d['title']}», {d['version']}" for d in docs]
     log = list(state.get("rag_qa_log") or []) + [{
@@ -1198,18 +1876,18 @@ class InterviewSummary(BaseModel):
 def post_interview_summary(state: InterviewState) -> dict:
     """Краткое резюме для кандидата (без оценок) + приглашение задать вопросы."""
     transcript = list(state.get("transcript") or [])
-    rows = "\n".join(
-        f"- [{r.get('topic')}] Вопрос: {r.get('question')} | Ответ: {r.get('answer')}" for r in transcript
-    )
+    rows = compact_transcript(transcript, 2800)
     system = (
         "Ты — AI-HR. Составь для кандидата краткое резюме прошедшего интервью: темы и 2–4 ключевых тезиса из ЕГО ответов. "
-        "Без оценок, баллов и кадровых выводов, нейтрально, по-русски: только то, что кандидат рассказал, "
+        "Без оценок, баллов и кадровых выводов (никаких «свидетельствует о навыках»), нейтрально, по-русски: только то, что кандидат рассказал, "
         "без указания недостатков и того, чего он НЕ сказал. "
         "Отвечай только JSON: {\"topics\": [str], \"takeaways\": [str]}."
     )
     try:
         s = chat_json(InterviewSummary, system, f"Интервью:\n{rows}", temperature=0.2, seed=61)
-        topics, takeaways = s.topics, s.takeaways
+        topics = s.topics
+        takeaways = [re.split(r",?\s+(?:что\s+)?(?:свидетельствует|говорит|показывает|указывает|подтверждает)\b", t)[0].strip(" ,;") for t in s.takeaways]
+        takeaways = [t for t in takeaways if t]
     except Exception:  # noqa: BLE001
         topics = [str(r.get("topic")) for r in transcript]
         takeaways = [f"{r.get('topic')}: {str(r.get('answer'))[:120]}" for r in transcript if not r.get("unintelligible")]
@@ -1218,7 +1896,7 @@ def post_interview_summary(state: InterviewState) -> dict:
         "Спасибо, основные вопросы интервью закончились. Краткое резюме нашей беседы:\n"
         f"• Темы: {', '.join(topics)}.\n"
         + "".join(f"• {t}\n" for t in takeaways)
-        + (f"• По {clar} вопрос(ам) мы дополнительно уточняли детали.\n" if clar else "")
+        + (f"• Уточняющие вопросы понадобились по {clar} из {len(transcript)} основных вопросов.\n" if clar else "")
         + "\nЕсть ли у вас вопросы по вакансии, команде или условиям работы? "
         "Если вопросов нет, напишите «нет» или нажмите «Вопросов нет, завершить»."
     )
@@ -1291,31 +1969,46 @@ def generate_reports(state: InterviewState) -> dict:
         if not row.get("unintelligible") and row.get("complete") is False
     ]
     vacancy = state["vacancy"]
-    payload = {
-        "vacancy": vacancy,
-        "candidate_name": state.get("candidate_name"),
-        "transcript": transcript,
-        "rag_qa": state.get("rag_qa_log") or [],
-        "unintelligible": unintel,
-        "incomplete_answers": incomplete,
-        "stopped_by_hr": stopped,
-    }
     system = (
-        "Ты — модуль отчётов агента AI-HR. Оцени первичное интервью только по транскрипции, "
-        "резюме и критериям вакансии. Не принимай кадровое решение и не рекомендуй нанять или отказать. "
+        "Ты — модуль отчётов агента AI-HR. Оцени первичное интервью только по транскрипции "
+        "и критериям вакансии. Не принимай кадровое решение и не рекомендуй нанять или отказать. "
         "Отвечай только валидным JSON без markdown. "
         "Схема: {\"technical_skills\": 0-100, \"communication\": 0-100, \"vacancy_fit\": 0-100, "
         "\"overall\": 0-100, \"strengths\": [str], \"risks\": [str], "
         "\"unintelligible_flags\": [str], \"summary\": str, \"justification\": str}. "
-        "Если ответ помечен как «неразборчиво», не додумывай его текст; укажи это в unintelligible_flags и risks."
+        "Если ответ помечен как «НЕРАЗБОРЧИВО», не додумывай его текст; укажи это в unintelligible_flags и risks. "
+        "Тексты strengths/risks/summary/justification — кратко (1–2 предложения каждый)."
     )
     user = (
-        f"Вакансия: {vacancy['title']} в {vacancy['company']}.\n"
-        f"Требования: {'; '.join(vacancy['requirements'])}.\n"
+        f"Вакансия: {compact_vacancy(vacancy)}\n"
         f"Кандидат: {state.get('candidate_name')}.\n"
-        f"Данные интервью (JSON):\n{payload}"
+        f"Остановлено HR досрочно: {'да' if stopped else 'нет'}.\n"
+        f"Интервью (вопрос — ответ; длинные ответы сокращены):\n{compact_transcript(transcript)}\n"
+        f"Вопросы кандидата и ответы AI-HR:\n{compact_rag(state.get('rag_qa_log') or [])}\n"
+        f"Неразборчивые ответы: {len(unintel)}; неполные ответы: {len(incomplete)}."
     )
-    scores = chat_json(InterviewScores, system, user, temperature=0.2, seed=31)
+    scoring_mode = "llm"
+    scoring_note = ""
+    try:
+        scores = chat_json(InterviewScores, system, user, temperature=0.2, seed=31, max_tokens=800)
+    except Exception as exc:  # noqa: BLE001 — отчёт обязан сформироваться при любой ошибке LLM
+        scoring_mode = "fallback_rules"
+        scoring_note = f"{type(exc).__name__}: {str(exc)[:240]}"
+        print(f"[generate_reports] LLM-оценка недоступна, правиловый fallback: {scoring_note}")
+        scores = fallback_scores(transcript, unintel, incomplete, scoring_note)
+    if not unintel:  # LLM иногда «придумывает» неразборчивые ответы — их не было
+        scores.risks = [x for x in scores.risks if "неразборч" not in x.lower()]
+        scores.unintelligible_flags = []
+    gaps_n = sum(1 for r in transcript if (not r.get("unintelligible")) and (r.get("complete") is False or r.get("skipped")))
+    cap = max(20, 100 - 18 * gaps_n - 30 * len(unintel))
+    calibrated = False
+    if gaps_n or unintel:
+        for fld in ("technical_skills", "communication", "vacancy_fit", "overall"):
+            if getattr(scores, fld) > cap:
+                setattr(scores, fld, cap)
+                calibrated = True
+        if calibrated:
+            scores.justification = (scores.justification.rstrip() + f" [Калибровка: баллы ограничены {cap}, т.к. неполных/пропущенных ответов — {gaps_n}, неразборчивых — {len(unintel)}.]").strip()
     score_map = {
         "Технические навыки": scores.technical_skills,
         "Коммуникация": scores.communication,
@@ -1339,12 +2032,15 @@ def generate_reports(state: InterviewState) -> dict:
         "questions_and_answers": transcript,
         "rag_qa": state.get("rag_qa_log") or [],
         "scores": score_map,
+        "scoring_mode": scoring_mode,
+        "scoring_note": scoring_note,
         "strengths": scores.strengths,
         "risks": scores.risks,
         "unintelligible_flags": unintel or scores.unintelligible_flags,
         "summary": scores.summary,
         "justification": scores.justification,
         "question_validation": state.get("validation_summary") or {},
+        "interview_plan": state.get("gap_plan") or [],
         "answer_completeness": {
             "answered": len(transcript),
             "complete": sum(1 for r in transcript if r.get("complete")),
@@ -1381,7 +2077,11 @@ def generate_reports(state: InterviewState) -> dict:
         "incompleteness_reasons": unintel + incomplete,
         "candidate_questions_after_interview": len([r for r in state.get("rag_qa_log") or [] if r.get("phase") == "после интервью"]),
         "needs_hr_review": True,
-        "technical_issues": ([f"Низкая уверенность ASR, ответ помечен «неразборчиво»: {x}" for x in unintel] if unintel else []),
+        "scoring_mode": scoring_mode,
+        "technical_issues": (
+            ["LLM-оценка недоступна, баллы рассчитаны по правилам (fallback_rules) — нужна ручная проверка HR."]
+            if scoring_mode != "llm" else []
+        ) + ([f"Низкая уверенность ASR, ответ помечен «неразборчиво»: {x}" for x in unintel] if unintel else []),
         "scores_overview": score_map,
         "hitl_note": "Отчёт готов к проверке HR (UC-REVIEW-01). Кадровое решение без контроля человека не формируется.",
     }
@@ -1676,6 +2376,7 @@ def public_view(state: dict) -> dict:
         "trace": state.get("trace") or [],
         "question_validation": state.get("question_validation") or [],
         "validation_summary": state.get("validation_summary") or {},
+        "gap_plan": state.get("gap_plan") or [],
         "chat": state.get("chat") or [],
         "hr_edit_log": state.get("hr_edit_log") or [],
         "current_followup": state.get("current_followup") or "",

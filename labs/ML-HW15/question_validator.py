@@ -78,6 +78,7 @@ class ReviserOut(BaseModel):
 class ValidationState(BaseModel):
     question: str
     topic: str = ""
+    focus: dict = Field(default_factory=dict)  # {kind, aspect, status} пункта плана «сначала пробелы»
     vacancy: dict = Field(default_factory=dict)
     resume: str = ""
     previous: List[str] = Field(default_factory=list)
@@ -95,6 +96,7 @@ class ValidationState(BaseModel):
     llm_issues: List[str] = Field(default_factory=list)
     llm_score: Optional[int] = None
     improved_question: Optional[str] = None
+    scored: Dict[str, dict] = Field(default_factory=dict)  # norm(текст) → {text, rule_score, rule_valid, compliance_ok, llm_score, score, order}
     steps: List[str] = Field(default_factory=list)
     next_node: str = "RULES"
 
@@ -133,9 +135,9 @@ QUESTION_CUES = re.compile(
 )
 
 SAFE_TEMPLATES = {
-    "опыт": "Какая из ваших прошлых обязанностей ближе всего к задачам вакансии «{title}» и какого результата вы в ней добились?",
+    "опыт": "Расскажите о вашем последнем месте работы: какова была ваша роль и за что вы отвечали?",
     "навыки": "Какие инструменты и навыки из требований вакансии «{title}» вы применяли на практике? Приведите конкретный пример.",
-    "проекты и мотивация": "Какая задача из вашего опыта лучше всего показывает ваш интерес к роли «{title}»?",
+    "проекты и мотивация": "Что именно привлекает вас в роли «{title}» и в работе в нашей команде?",
 }
 
 
@@ -325,6 +327,40 @@ def _vacancy_brief(vacancy: dict) -> str:
     )
 
 
+def _key(text: str) -> str:
+    return " ".join(re.findall(r"[a-zа-я0-9]+", _norm(text)))
+
+
+def _register(state: ValidationState, text: str, res: dict | None = None) -> dict:
+    """Запоминает вариант вопроса и его оценку по правилам (одна запись на нормализованный текст)."""
+    k = _key(text)
+    if k not in state.scored:
+        res = res or rule_check(text, state.vacancy, state.resume, state.previous)
+        state.scored[k] = {"text": text, "rule_score": int(res["score"]), "rule_valid": bool(res["valid"]),
+                           "compliance_ok": bool(res["compliance_ok"]), "issues": list(res["issues"]),
+                           "llm_score": None, "score": int(res["score"]), "order": len(state.scored)}
+    return state.scored[k]
+
+
+def _llm_score_once(state: ValidationState, text: str):
+    """Оценка критиком ровно ОДИН раз на текст: повтор на идентичной формулировке даёт случайный дрейф баллов.
+    Возвращает (запись, CriticOut|None, из_кэша)."""
+    ent = _register(state, text)
+    if ent["llm_score"] is not None:
+        return ent, None, True
+    out = _critic_call(state, text)
+    ent["llm_score"] = int(out.score)
+    ent["score"] = min(ent["rule_score"], int(out.score))
+    ent["critic_issues"] = [str(i) for i in out.issues if str(i).strip()]
+    return ent, out, False
+
+
+def _best(state: ValidationState) -> dict | None:
+    """Лучший допустимый вариант (проходит правила и комплаенс); при равенстве — более ранний (оригинал)."""
+    ok = [e for e in state.scored.values() if e["rule_valid"] and e["compliance_ok"]]
+    return max(ok, key=lambda e: (e["score"], -e["order"])) if ok else None
+
+
 def node_rules(state: ValidationState) -> ValidationState:
     res = rule_check(state.question, state.vacancy, state.resume, state.previous)
     state.rule_issues = res["issues"]
@@ -337,6 +373,7 @@ def node_rules(state: ValidationState) -> ValidationState:
     )
     state.rule_major = res["major_issues"]
     state.rule_valid = res["valid"]
+    _register(state, state.question, res)
     state.next_node = "CRITIC" if state.use_llm else ("END" if res["valid"] else "REVISER")
     return state
 
@@ -365,14 +402,14 @@ def _critic_call(state: ValidationState, question: str) -> CriticOut:
         f"Вакансия: {_vacancy_brief(state.vacancy)}\n"
         f"Резюме: {(state.resume or '')[:1600]}\n"
         f"Тема вопроса: {state.topic or '—'}\n"
-        f"Вопрос: {question}"
+        f"Вопрос: {question[:600]}"
     )
     return chat_json(CriticOut, CRITIC_SYSTEM, user, temperature=0.0, seed=41)
 
 
 def node_critic(state: ValidationState) -> ValidationState:
     try:
-        out = _critic_call(state, state.question)
+        _, out, _ = _llm_score_once(state, state.question)
         state.llm_valid = bool(out.valid) and int(out.score) >= 70
         state.llm_issues = [f"LLM-критик: {i}" for i in out.issues if str(i).strip()]
         state.llm_score = int(out.score)
@@ -404,7 +441,8 @@ def node_reviser(state: ValidationState) -> ValidationState:
         user = (
             f"Вакансия: {_vacancy_brief(state.vacancy)}\n"
             f"Тема: {state.topic or 'опыт'}\n"
-            f"Исходный вопрос: {state.question}\n"
+            + (f"Вопрос должен оставаться про ОДИН пункт вакансии: «{state.focus.get('aspect')}».\n" if state.focus.get("aspect") else "")
+            + f"Исходный вопрос: {(state.question or '')[:600]}\n"
             + (f"Предыдущая неудачная правка: {state.improved_question}\n" if state.revise_rounds and state.improved_question else "")
             + f"Замечания: {'; '.join(issues) or 'нет'}"
         )
@@ -419,8 +457,15 @@ def node_reviser(state: ValidationState) -> ValidationState:
         improved = fix_punctuation(state.question)
         state.steps.append("REVISER: механически закрыты кавычки/скобки")
     if not improved:
-        improved = safe_template(state.topic, state.vacancy)
+        improved = safe_template(state.topic, state.vacancy, state.focus)
         state.steps.append("REVISER: безопасный шаблон по теме")
+    if _key(improved) in state.scored:
+        # редактор вернул уже оценённый текст: повторную оценку не делаем, пробуем другой вариант — шаблон
+        state.steps.append("REVISER: формулировка совпала с уже оценённой — повторный вызов критика пропущен")
+        tpl = safe_template(state.topic, state.vacancy, state.focus)
+        if _key(tpl) not in state.scored:
+            improved = tpl
+            state.steps.append("REVISER: вместо дубля взят безопасный шаблон по теме")
     state.improved_question = improved
     state.revise_rounds += 1
     state.next_node = "VERIFY"
@@ -428,39 +473,43 @@ def node_reviser(state: ValidationState) -> ValidationState:
 
 
 def node_verify(state: ValidationState) -> ValidationState:
-    res = rule_check(state.improved_question or "", state.vacancy, state.resume, state.previous)
-    state.final_score = res["score"]
-    if not res["valid"] and state.use_llm and state.revise_rounds < 2 and state.compliance_ok is not None:
-        state.llm_issues = state.llm_issues + [f"Правила (правка): {i}" for i in res["issues"]]
-        state.steps.append(f"VERIFY: правка не прошла правила ({'; '.join(res['issues'])}) → ещё один раунд редактора")
-        state.next_node = "REVISER"
-        return state
+    text = state.improved_question or ""
+    res = rule_check(text, state.vacancy, state.resume, state.previous)
+    ent = _register(state, text, res)
+    state.final_score = ent["score"]
     if not res["valid"]:
-        fallback = safe_template(state.topic, state.vacancy)
-        state.steps.append(
-            f"VERIFY: переписанный вариант не прошёл правила ({'; '.join(res['issues'])}) → шаблон"
-        )
+        if state.use_llm and state.revise_rounds < 2 and state.compliance_ok is not None:
+            state.llm_issues = state.llm_issues + [f"Правила (правка): {i}" for i in res["issues"]]
+            state.steps.append(f"VERIFY: правка не прошла правила ({'; '.join(res['issues'])}) → ещё один раунд редактора")
+            state.next_node = "REVISER"
+            return state
+        fallback = safe_template(state.topic, state.vacancy, state.focus)
+        state.steps.append(f"VERIFY: переписанный вариант не прошёл правила ({'; '.join(res['issues'])}) → шаблон")
+        fent = _register(state, fallback)
         state.improved_question = fallback
-        state.final_score = rule_check(fallback, state.vacancy, state.resume, state.previous)["score"]
+        state.final_score = fent["score"]
         if state.use_llm and state.llm_valid is not None:
             try:
-                out = _critic_call(state, fallback)
-                state.final_llm_score = int(out.score)
-                state.final_score = min(state.final_score, int(out.score))
-                state.steps.append(f"VERIFY-CRITIC (шаблон): score={out.score}")
+                fent, out, cached = _llm_score_once(state, fallback)
+                state.final_llm_score = fent["llm_score"]
+                state.final_score = fent["score"]
+                state.steps.append(f"VERIFY-CRITIC (шаблон): score={fent['llm_score']}" + (" (из кэша)" if cached else ""))
             except Exception as exc:  # noqa: BLE001
                 state.steps.append(f"VERIFY-CRITIC: LLM недоступна ({type(exc).__name__})")
     else:
         state.steps.append(f"VERIFY: переписанный вариант прошёл правила (score={res['score']})")
         if state.use_llm and state.llm_valid is not None:
-            # Повторная оценка тем же строгим критиком: итоговый балл = min(правила, LLM).
+            # Итоговый балл = min(правила, LLM); критик вызывается один раз на каждый уникальный текст.
             try:
-                out = _critic_call(state, state.improved_question)
-                state.final_llm_score = int(out.score)
-                state.final_score = min(res["score"], int(out.score))
-                state.steps.append(f"VERIFY-CRITIC: score={out.score}" + (f", замечания: {'; '.join(out.issues)}" if out.issues else ""))
-                if int(out.score) < 70 and state.revise_rounds < 2:
-                    state.llm_issues = state.llm_issues + [f"LLM-критик (правка): {i}" for i in out.issues if str(i).strip()]
+                ent, out, cached = _llm_score_once(state, text)
+                state.final_llm_score = ent["llm_score"]
+                state.final_score = ent["score"]
+                state.steps.append(
+                    f"VERIFY-CRITIC: score={ent['llm_score']}" + (" (повтор текста — оценка из кэша)" if cached else "")
+                    + (f", замечания: {'; '.join(ent.get('critic_issues') or [])}" if ent.get("critic_issues") and not cached else "")
+                )
+                if ent["llm_score"] < 70 and state.revise_rounds < 2:
+                    state.llm_issues = state.llm_issues + [f"LLM-критик (правка): {i}" for i in ent.get("critic_issues") or []]
                     state.steps.append("VERIFY: правка слабее 70 баллов → ещё один раунд редактора")
                     state.next_node = "REVISER"
                     return state
@@ -470,7 +519,26 @@ def node_verify(state: ValidationState) -> ValidationState:
     return state
 
 
-def safe_template(topic: str, vacancy: dict | None) -> str:
+def focus_question(kind: str, aspect: str, bucket: int = 0) -> str:
+    """Грамотный одноаспектный вопрос про конкретный пункт вакансии (пробел/уточнение). Без склонения пункта: он в «».
+    kind: требование | обязанность | плюс; bucket: 0 — в резюме нет, 1 — упомянуто кратко, 2 — подтвердить."""
+    a = " ".join((aspect or "").split()).strip(" .;,")
+    if len(a) > 90:
+        a = a[:90].rsplit(" ", 1)[0]
+    if kind == "обязанность":
+        return f"Как вы решали задачу «{a}» на прошлых местах работы?"
+    if kind == "плюс":
+        return f"Расскажите, в каких задачах вы сталкивались с «{a}»?"
+    if bucket == 0:
+        return f"В вашем резюме нет деталей по пункту «{a}». Расскажите, в каких задачах вы с этим сталкивались?"
+    if bucket == 1:
+        return f"Вы упоминаете «{a}» лишь кратко. Можете привести один конкретный пример из практики?"
+    return f"Какой самый показательный пример из вашей практики по пункту «{a}»?"
+
+
+def safe_template(topic: str, vacancy: dict | None, focus: dict | None = None) -> str:
+    if focus and focus.get("aspect") and focus.get("kind") in ("требование", "обязанность", "плюс"):
+        return focus_question(focus["kind"], focus["aspect"], int(focus.get("bucket", 0)))
     title = (vacancy or {}).get("title") or "этой вакансии"
     key = (topic or "").lower()
     for k, tpl in SAFE_TEMPLATES.items():
@@ -510,8 +578,22 @@ def _verdict(state: ValidationState) -> QuestionVerdict:
         score = min(score, state.llm_score)
     if not state.compliance_ok:
         score = min(score, 15)
+    best = _best(state)
+    final_score_override = None
+    final_llm_override = state.final_llm_score
     if valid:
         improved = None
+    elif best is not None and best["order"] == 0:
+        # ни одна правка не оказалась лучше исходного допустимого текста — не заменяем более слабым вариантом
+        improved = None
+        final_score_override = best["score"]
+        state.steps.append(f"BEST: оставлен исходный вариант (score={best['score']}): правки были не лучше")
+    elif best is not None:
+        improved = best["text"]
+        final_score_override = best["score"]
+        final_llm_override = best["llm_score"]
+        if _key(improved) != _key(state.improved_question or ""):
+            state.steps.append(f"BEST: выбран лучший из проверенных вариантов (score={best['score']})")
     else:
         improved = state.improved_question
     return QuestionVerdict(
@@ -521,10 +603,11 @@ def _verdict(state: ValidationState) -> QuestionVerdict:
         issues=issues,
         improved_question=improved,
         score=max(0, min(100, int(score))),
-        final_score=(state.final_score if improved else max(0, min(100, int(score)))),
+        final_score=(final_score_override if final_score_override is not None
+                     else (state.final_score if improved else max(0, min(100, int(score))))),
         rule_score=state.rule_score,
         llm_score=state.llm_score,
-        final_llm_score=state.final_llm_score,
+        final_llm_score=final_llm_override,
         revise_rounds=state.revise_rounds,
         rule_issues=state.rule_issues,
         llm_issues=state.llm_issues,
@@ -545,10 +628,12 @@ def validate_question(
     topic: str = "",
     previous: list[str] | None = None,
     use_llm: bool = True,
+    focus: dict | None = None,
 ) -> QuestionVerdict:
     state = ValidationState(
         question=question or "",
         topic=topic or "",
+        focus=dict(focus or {}),
         vacancy=vacancy or {},
         resume=resume or "",
         previous=list(previous or []),
@@ -568,7 +653,8 @@ def validate_questions(
     finals: list[str] = []
     for q in questions:
         v = validate_question(
-            q.get("question") or "", vacancy, resume, q.get("topic") or "", previous=finals, use_llm=use_llm
+            q.get("question") or "", vacancy, resume, q.get("topic") or "", previous=finals, use_llm=use_llm,
+            focus=q.get("focus"),
         )
         verdicts.append(v)
         finals.append(v.final_question)

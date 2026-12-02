@@ -1,4 +1,4 @@
-"""Однократный ответ, повторный поиск и сборка контекста в бюджет."""
+"""Однократный ответ, повторный поиск и сборка контекста в бюджет окна 4096."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ _ACTION = {
     "нехватка": "недостаточно",
     "insufficient": "недостаточно",
 }
+_FIELDS = {"действие", "не_хватает", "запрос", "ответ"}
 
 
 @dataclass
@@ -39,6 +40,7 @@ class StepLog:
     seconds: float
     prompt_tokens: int
     completion_tokens: int
+    format_ok: bool = True
 
 
 @dataclass
@@ -55,6 +57,7 @@ class AnswerRun:
     completion_tokens: int
     steps: list[StepLog] = field(default_factory=list)
     stop_reason: str = ""
+    truncated: bool = False
 
 
 @dataclass
@@ -63,30 +66,41 @@ class Decision:
     missing: str
     followup: str
     answer: str
+    parsed: bool = True
+
+
+def _field_key(head):
+    key = head.strip().strip("*#_ -").casefold().replace("ё", "е")
+    return re.sub(r"\s+", "_", key).strip("*_")
+
+
+def _clean(value):
+    value = value.strip().strip("*").strip()
+    return "" if value in {"-", "—", "–"} else value
 
 
 def parse_decision(text):
+    """Читает четыре строки решения. Допускает markdown-жирный шрифт и ответ на несколько строк."""
     fields = {}
+    current = None
     for line in (text or "").splitlines():
-        if ":" not in line:
-            continue
-        key, _, value = line.partition(":")
-        key = key.strip().casefold().replace("ё", "е").replace(" ", "_")
-        fields[key] = value.strip()
-    raw_action = fields.get("действие", "").casefold().replace("ё", "е")
-    action = _ACTION.get(raw_action.split()[0] if raw_action else "", "")
+        head, separator, tail = line.partition(":")
+        key = _field_key(head) if separator else ""
+        if key in _FIELDS:
+            current = key
+            fields[key] = tail.strip()
+        elif current == "ответ" and line.strip():
+            fields["ответ"] = f"{fields['ответ']}\n{line.strip()}".strip()
+    raw_action = _clean(fields.get("действие", "")).casefold().replace("ё", "е")
+    first_word = re.sub(r"[^\w]", "", raw_action.split()[0]) if raw_action.split() else ""
+    action = _ACTION.get(first_word, "")
     if not action:
-        return Decision("ответить", "", "", (text or "").strip())
-    answer = fields.get("ответ", "").strip()
-    if answer in {"-", "—", ""}:
-        answer = ""
-    followup = fields.get("запрос", "").strip()
-    if followup in {"-", "—"}:
-        followup = ""
-    missing = fields.get("не_хватает", "").strip()
-    if missing in {"-", "—"}:
-        missing = ""
-    return Decision(action, missing, followup, answer)
+        return Decision("ответить", "", "", (text or "").strip(), parsed=False)
+    missing = _clean(fields.get("не_хватает", ""))
+    followup = _clean(fields.get("запрос", ""))
+    if action == "искать" and not followup:
+        followup = missing
+    return Decision(action, missing, followup, _clean(fields.get("ответ", "")))
 
 
 def render_chunks(chunks):
@@ -105,7 +119,8 @@ def messages(question, context, instruction):
 def pack_texts(question, blocks, budget, instruction, count_tokens):
     """В бюджет входит префикс найденных блоков. Хвост, который не помещается, отбрасывается.
 
-    Модель получает только тот текст, который прошёл эту проверку.
+    Модель получает только тот текст, который прошёл эту проверку. Бюджет меньше окна Ollama
+    на длину ответа, поэтому Ollama сама ничего не обрезает.
     """
     accepted = []
     for block in blocks:
@@ -122,7 +137,8 @@ def _chunk_blocks(chunks):
     return [f"[{chunk.doc_id}] {chunk.text}" for chunk in chunks]
 
 
-def _finish(question_id, variant, answer, chunks, context, searches, seconds, prompt, completion, steps, stop):
+def _finish(question_id, variant, answer, chunks, context, searches, seconds, prompt, completion, steps, stop,
+            truncated=False):
     return AnswerRun(
         question_id=question_id,
         variant=variant,
@@ -136,6 +152,7 @@ def _finish(question_id, variant, answer, chunks, context, searches, seconds, pr
         completion_tokens=completion,
         steps=steps,
         stop_reason=stop,
+        truncated=truncated,
     )
 
 
@@ -153,6 +170,7 @@ def answer_once(question, retriever, generator, method, *, k=SELECTED_K, budget=
     return _finish(
         question.id, variant, generated.text, kept, context, 1,
         perf_counter() - start, generated.prompt_tokens, generated.completion_tokens, [], "один поиск",
+        getattr(generated, "truncated", False),
     )
 
 
@@ -173,6 +191,7 @@ def answer_long(question, retriever, generator, *, budget=BUDGET, variant="longr
     return _finish(
         question.id, variant, generated.text, kept_chunks, context, 1,
         perf_counter() - start, generated.prompt_tokens, generated.completion_tokens, [], "один поиск",
+        getattr(generated, "truncated", False),
     )
 
 
@@ -188,7 +207,12 @@ def answer_iterative(
     question, retriever, generator, method, *,
     k=SELECTED_K, budget=BUDGET, max_calls=MAX_SEARCH_CALLS, variant="iterative",
 ):
-    """Цикл по мотивам Search-R1 без обучения: ищет, спрашивает модель и останавливается кодом."""
+    """Цикл по мотивам Search-R1 без обучения: ищет, спрашивает модель и останавливается кодом.
+
+    Решение модели («ответить», «искать», «недостаточно») управляет только поиском.
+    Итоговый ответ даёт та же инструкция и тот же генератор, что у обычной RAG,
+    по всем найденным фрагментам. Черновик из решения в ответ не попадает.
+    """
     start = perf_counter()
     seen_queries = []
     found = {}
@@ -199,6 +223,7 @@ def answer_iterative(
     query = question.text
     stop = ""
     answer = ""
+    truncated = False
     packed_hits = []
     context = "Нет найденных материалов."
     searches = 0
@@ -231,7 +256,6 @@ def answer_iterative(
         reason = ""
         if decision.action == "ответить":
             reason = "данных достаточно"
-            answer = decision.answer or generated.text
         elif decision.action == "недостаточно":
             reason = "недостаток данных"
             answer = decision.answer or REFUSAL
@@ -249,10 +273,8 @@ def answer_iterative(
             decision.action, decision.missing, decision.followup, reason,
             perf_counter() - step_started,
             generated.prompt_tokens, generated.completion_tokens,
+            decision.parsed,
         ))
-        if reason == "лимит поисков" and decision.action == "искать":
-            stop = reason
-            break
         if reason:
             stop = reason
             break
@@ -269,6 +291,7 @@ def answer_iterative(
             )
             prompt_tokens += generated.prompt_tokens
             completion_tokens += generated.completion_tokens
+            truncated = getattr(generated, "truncated", False)
             answer = generated.text
         else:
             answer = REFUSAL
@@ -277,7 +300,7 @@ def answer_iterative(
         answer = REFUSAL
     return _finish(
         question.id, variant, answer, packed_hits, context, searches,
-        perf_counter() - start, prompt_tokens, completion_tokens, steps, stop,
+        perf_counter() - start, prompt_tokens, completion_tokens, steps, stop, truncated,
     )
 
 

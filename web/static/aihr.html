@@ -326,7 +326,15 @@
       const text = await res.text();
       let data = {};
       try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { detail: text }; }
-      if (!res.ok) throw new Error((data && data.detail) || ("HTTP " + res.status));
+      if (!res.ok) {
+        let d = data && data.detail;
+        if (Array.isArray(d)) d = d.map(x => (x && (x.msg || x.message)) || String(x)).join("; ");
+        else if (d && typeof d === "object") d = d.message || JSON.stringify(d);
+        if (!d || /^\s*(internal server error|<)/i.test(String(d))) {
+          d = "Сервер временно не смог обработать запрос (HTTP " + res.status + "). Ваше сообщение не потеряно — повторите отправку.";
+        }
+        throw new Error(d);
+      }
       return data;
     }
     const post = (url, body) => api(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });

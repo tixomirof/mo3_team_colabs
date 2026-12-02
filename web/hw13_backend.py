@@ -33,6 +33,7 @@ from mcp_qwen_client import (  # noqa: E402
     format_tool_trace_answer,
     list_tools,
     open_mcp_session,
+    prefer_precheck_messages,
     qwen_chat,
     summarize_tools,
     tool_result_to_text,
@@ -60,6 +61,58 @@ class CreateIn(BaseModel):
 
 class AuthIn(BaseModel):
     open_if_needed: bool = Field(default=True)
+
+
+
+RECORDING_TOOLS = {"stop_recording", "leave_meeting", "get_latest_recording"}
+
+
+def _recordings_from_trace(trace: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Extract saved .webm metadata so the web chat can show a player and download link."""
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def add(row: dict[str, Any]) -> None:
+        url = str(row.get("download_url") or row.get("url") or "").strip()
+        filename = str(row.get("filename") or "").strip()
+        if not url and filename:
+            url = f"/api/hw13/recordings/{filename}"
+        if not url or "/recordings/" not in url:
+            return
+        key = url
+        if key in seen:
+            return
+        seen.add(key)
+        if not filename:
+            filename = Path(url.split("?", 1)[0]).name
+        item = {
+            "download_url": url,
+            "filename": filename,
+        }
+        for field in ("path", "size_bytes", "duration_sec"):
+            if row.get(field) is not None:
+                item[field] = row[field]
+        items.append(item)
+
+    for step in trace or []:
+        name = step.get("name") or ""
+        raw = step.get("result")
+        data = raw if isinstance(raw, dict) else _parse_tool_json(str(raw or ""))
+        if name in RECORDING_TOOLS or data.get("download_url") or data.get("recording_saved"):
+            add(data)
+            rec = data.get("recording")
+            if isinstance(rec, dict):
+                add(rec)
+        # Recording of the previous meeting saved while creating a new one.
+        for row in data.get("saved_recordings") or []:
+            if isinstance(row, dict):
+                add(row)
+        # «Покажи записи»: players for the most recent files only.
+        if name == "list_recordings":
+            for row in (data.get("recordings") or [])[:5]:
+                if isinstance(row, dict):
+                    add(row)
+    return items
 
 
 def _parse_tool_json(text: str) -> dict[str, Any]:
@@ -223,13 +276,22 @@ async def stream_chat(message: str):
         used = [step["name"] for step in result.get("tool_trace") or [] if step.get("name")]
         if used and "Инструменты MCP:" not in answer:
             answer = (answer + f"\n\nИнструменты MCP: {', '.join(used)}").strip()
+        answer = prefer_precheck_messages(answer, result.get("tool_trace") or [])
         answer = apply_recording_notice(answer, result.get("tool_trace") or [])
         if not answer:
             answer = "Не удалось получить текстовый ответ от модели или инструментов MCP. Повторите запрос."
+        recordings = _recordings_from_trace(result.get("tool_trace") or [])
+        if recordings:
+            # Guarantee the URL is in the bubble text so the player can also parse it.
+            for rec in recordings:
+                url = rec.get("download_url") or ""
+                if url and url not in answer:
+                    answer = f"{answer}\nСсылка: {url}".strip()
         payload = {
             "content": answer,
             "replace": True,
             "pending": False,
+            "recordings": recordings,
             "meta": {
                 "label": "MCP Телемост (ML-HW13)",
                 "model": result.get("model") or DEFAULT_MODEL,

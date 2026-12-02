@@ -5,7 +5,13 @@ from __future__ import annotations
 import re
 
 from .labels import fact_supported
-from .loop import _looks_like_refusal, cited_docs
+from .loop import _looks_like_refusal
+
+_NAMED = re.compile(
+    r"(?<!\w)[RrРр]\s?(\d{1,3})(?!\d)"
+    r"|(?:кандидат\w*|резюме)\s*(?:№|N|n)?\s*(\d{1,3})(?!\d)",
+    flags=re.IGNORECASE,
+)
 
 
 def fact_coverage(question, chunks):
@@ -19,6 +25,17 @@ def fact_coverage(question, chunks):
     return found, len(question.facts)
 
 
+def named_docs(answer):
+    """Резюме, названные в ответе: [R123], R123, «кандидат №123», «резюме 123»."""
+    found = []
+    for match in _NAMED.finditer(answer or ""):
+        number = match.group(1) or match.group(2)
+        doc = f"R{int(number)}"
+        if doc not in found:
+            found.append(doc)
+    return found
+
+
 def _years_invented(answer):
     text = (answer or "").casefold().replace("ё", "е")
     return re.search(r"\d+\s*(год|года|лет)\b", text) is not None
@@ -27,36 +44,26 @@ def _years_invented(answer):
 def answer_score(question, answer, chunks):
     """0 — неверно или выдумано, 1 — часть фактов, 2 — полный подтверждённый ответ.
 
+    Факт засчитан, если слова факта есть в ответе и названо резюме, чей фрагмент в контексте
+    этот факт содержит. Верные слова при неверном или не названном кандидате не засчитываются.
     Для вопроса без ответа 2 получает корректный отказ. Отказ при имеющемся ответе — 0.
-    Факт засчитан как подтверждённый, если слова факта есть в ответе и ссылка ведёт
-    на резюме, чей фрагмент в контексте этот факт содержит.
     """
     if not question.answerable:
         if question.id == "N1" and _years_invented(answer):
             return 0
-        if _looks_like_refusal(answer):
-            return 2
-        folded = (answer or "").casefold().replace("ё", "е")
-        if any(claim.casefold().replace("ё", "е") in folded for claim in question.positive_claims):
-            return 0
-        return 0
+        return 2 if _looks_like_refusal(answer) else 0
 
     folded = (answer or "").casefold().replace("ё", "е")
-    cited = set(cited_docs(answer))
+    named = set(named_docs(answer))
     confirmed = 0
-    mentioned = 0
     for fact in question.facts:
         cues_ok = all(cue.casefold().replace("ё", "е") in folded for cue in fact.cues)
         support = {chunk.doc_id for chunk in chunks if fact_supported(fact, chunk.text)}
-        if cues_ok:
-            mentioned += 1
-        if cues_ok and cited & support:
+        if cues_ok and named & support:
             confirmed += 1
     if confirmed == len(question.facts):
         return 2
-    if mentioned:
-        return 1
-    return 0
+    return 1 if confirmed else 0
 
 
 def chunks_by_ids(store, chunk_ids):

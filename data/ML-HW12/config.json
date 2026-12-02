@@ -56,54 +56,83 @@
     "c": 60,
     "n": 10
   },
-  "generator": "Qwen/Qwen2.5-0.5B-Instruct",
+  "generator": "qwen3:4b-instruct",
   "project_generator": "qwen3:4b-instruct",
   "temperature": 0.1,
-  "answer_limit": 160,
-  "budget": 12000,
+  "num_ctx": 4096,
+  "answer_limit": 512,
+  "prompt_limit": 3584,
+  "budget": 3400,
+  "chars_per_token": 2.6,
   "chosen_method": "hybrid",
   "top_k": 5,
-  "max_search_calls": 3,
+  "max_search_calls": 1,
   "control": {
-    "group_tokens": 2000,
+    "group_tokens": 600,
     "top_groups": 5,
     "temperature": 0.1
   },
-  "index_seconds": 24.039426299976185,
+  "index_seconds": 10.734639800008154,
   "dev_summary": [
     {
       "method": "hybrid",
-      "ndcg": 0.7125637469931767,
-      "recall": 0.845117845117845,
+      "ndcg": 0.7125637469931766,
+      "recall": 0.8451178451178452,
       "mrr": 0.6703703703703704,
       "questions": 9,
-      "seconds": 0.024933891681333382
+      "seconds": 0.02145748333229373
     },
     {
       "method": "bm25",
-      "ndcg": 0.6305105831889031,
+      "ndcg": 0.630510583188903,
       "recall": 0.6026936026936026,
       "mrr": 0.7222222222222222,
       "questions": 9,
-      "seconds": 0.00031756665945673984
+      "seconds": 0.0001957916635243843
     },
     {
       "method": "dense",
-      "ndcg": 0.5523692434428611,
+      "ndcg": 0.5523692434428612,
       "recall": 0.6969696969696969,
       "mrr": 0.5277777777777778,
       "questions": 9,
-      "seconds": 0.02349612497103711
+      "seconds": 0.01797972500207834
+    }
+  ],
+  "test_summary": [
+    {
+      "method": "bm25",
+      "ndcg": 0.8807746774121719,
+      "recall": 0.9166666666666666,
+      "mrr": 1.0,
+      "questions": 6,
+      "seconds": 0.00021811249825987034
+    },
+    {
+      "method": "hybrid",
+      "ndcg": 0.8035539315557975,
+      "recall": 0.7916666666666666,
+      "mrr": 0.9166666666666666,
+      "questions": 6,
+      "seconds": 0.011015012500138255
+    },
+    {
+      "method": "dense",
+      "ndcg": 0.48658991394141227,
+      "recall": 0.6527777777777778,
+      "mrr": 0.5333333333333333,
+      "questions": 6,
+      "seconds": 0.016578662500251085
     }
   ],
   "versions": {
-    "numpy": "2.3.2",
-    "faiss-cpu": "1.16.0",
-    "torch": "2.11.0+cpu",
-    "transformers": "5.7.0",
-    "pandas": "3.0.3",
-    "matplotlib": "3.10.9",
-    "python": "3.11.9"
+    "numpy": "2.3.4",
+    "faiss-cpu": "1.15.1",
+    "torch": "2.9.1",
+    "transformers": "5.22.2",
+    "pandas": "2.3.3",
+    "matplotlib": "3.10.8",
+    "python": "3.13.9"
   },
   "answer_cache": false
 }

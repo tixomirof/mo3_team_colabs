@@ -32,6 +32,10 @@ from mcp.server.mcpserver import MCPServer as FastMCP
 ROOT = Path(__file__).resolve().parent
 PROFILE_DIR = ROOT / ".chrome_profile"
 RECORDINGS_DIR = ROOT / "recordings"
+# Playwright/Chrome write their own temp download files (GUID names, CRX
+# component updates) into downloads_path. Keep them out of recordings/.
+DOWNLOAD_TMP_DIR = RECORDINGS_DIR / "_tmp"
+WEBM_MAGIC = b"\x1a\x45\xdf\xa3"
 DEBUG_DIR = ROOT / "debug"
 USER_DOWNLOADS = Path.home() / "Downloads"
 TELEMOST_URL = "https://telemost.yandex.ru"
@@ -183,6 +187,20 @@ def probe_media(path: Path) -> dict[str, Any]:
     return info
 
 
+def _unique_recording_path(name: str) -> Path:
+    """recordings/<name>.webm without overwriting an existing file."""
+    RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
+    base = Path(name).name or f"Запись встречи {datetime.now():%d.%m.%Y %H_%M_%S}.webm"
+    stem = Path(base).stem
+    suffix = Path(base).suffix or ".webm"
+    candidate = RECORDINGS_DIR / f"{stem}{suffix}"
+    n = 2
+    while candidate.exists():
+        candidate = RECORDINGS_DIR / f"{stem} ({n}){suffix}"
+        n += 1
+    return candidate
+
+
 def list_webm_files() -> list[Path]:
     files: list[Path] = []
     seen: set[str] = set()
@@ -242,6 +260,11 @@ class BrowserWorker:
         self.recording = False
         self._download_lock = threading.Lock()
         self._downloads: list[Path] = []
+        # Recordings captured in the current meeting session (any trigger:
+        # MCP stop, Telemost «Завершить встречу для всех», manual stop, hangup).
+        self.session_recordings: list[dict[str, Any]] = []
+        self._unreported_recordings: list[dict[str, Any]] = []
+        self._pending_downloads = 0
         self._thread.start()
         if not self._ready.wait(timeout=30):
             raise RuntimeError("Не удалось запустить поток Playwright")
@@ -261,7 +284,14 @@ class BrowserWorker:
             return
         try:
             while True:
-                item = self._q.get()
+                try:
+                    item = self._q.get(timeout=1.0)
+                except queue.Empty:
+                    # Sync Playwright only dispatches events while we call into it.
+                    # Pump them when idle so a Telemost download (meeting ended
+                    # for everyone, manual stop) is saved immediately.
+                    self._idle_pump()
+                    continue
                 if item is None:
                     break
                 func, args, kwargs, event, box = item
@@ -295,15 +325,125 @@ class BrowserWorker:
     def shutdown(self) -> None:
         self._q.put(None)
 
-    def _on_download(self, download) -> None:
+    def _idle_pump(self) -> None:
+        context = self.context
+        if context is None:
+            return
         try:
-            name = download.suggested_filename or f"telemost_{_now_stamp()}.webm"
-            dest = RECORDINGS_DIR / Path(name).name
-            download.save_as(str(dest))
-            with self._download_lock:
-                self._downloads.append(dest)
+            pages = [p for p in context.pages if not p.is_closed()]
+        except Exception:
+            return
+        if not pages:
+            return
+        try:
+            pages[0].wait_for_timeout(50)
         except Exception:
             pass
+
+    def _pump_events(self, seconds: float = 0.25) -> None:
+        context = self.context
+        page = None
+        if context is not None:
+            try:
+                page = next((p for p in context.pages if not p.is_closed()), None)
+            except Exception:
+                page = None
+        if page is None:
+            time.sleep(seconds)
+            return
+        try:
+            page.wait_for_timeout(max(1, int(seconds * 1000)))
+        except Exception:
+            time.sleep(seconds)
+
+    def _drain_downloads(self, timeout: float = 2.0, *, want_new_since: int | None = None) -> bool:
+        """Let pending download events finish. True if a (new) recording was captured."""
+        start = time.time()
+        deadline = start + max(0.3, timeout)
+        min_until = start + min(0.6, timeout)
+        while True:
+            self._pump_events(0.25)
+            with self._download_lock:
+                pending = self._pending_downloads
+                count = len(self.session_recordings)
+            now = time.time()
+            if pending == 0:
+                if want_new_since is not None:
+                    if count > want_new_since:
+                        return True
+                elif now >= min_until:
+                    return count > 0
+            if now >= deadline:
+                return want_new_since is not None and count > want_new_since
+
+    def _take_unreported(self) -> list[dict[str, Any]]:
+        with self._download_lock:
+            items = list(self._unreported_recordings)
+            self._unreported_recordings.clear()
+        return items
+
+    def _has_unreported(self) -> bool:
+        with self._download_lock:
+            return bool(self._unreported_recordings)
+
+    def _on_download(self, download) -> None:
+        """Save ANY Telemost recording download at once (validated WebM, unique name)."""
+        with self._download_lock:
+            self._pending_downloads += 1
+        tmp: Path | None = None
+        suggested = ""
+        try:
+            suggested = Path(download.suggested_filename or "").name
+            DOWNLOAD_TMP_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = DOWNLOAD_TMP_DIR / f"incoming_{int(time.time() * 1000)}_{id(download)}.part"
+            download.save_as(str(tmp))
+            try:
+                download.delete()  # drop Playwright's GUID temp copy
+            except Exception:
+                pass
+            size = tmp.stat().st_size if tmp.exists() else 0
+            head = b""
+            if size:
+                with tmp.open("rb") as fh:
+                    head = fh.read(4)
+            if size < 1024 or head != WEBM_MAGIC:
+                self._nav_log(f"download ignored (not a WebM recording): {suggested!r} size={size} head={head.hex()}")
+                return
+            name = suggested if suggested.lower().endswith(".webm") else (
+                f"Запись встречи {datetime.now():%d.%m.%Y %H_%M_%S}.webm"
+            )
+            dest = _unique_recording_path(name)
+            os.replace(tmp, dest)
+            tmp = None
+            info = describe_recording(dest)
+            with self._download_lock:
+                self._downloads.append(dest)
+                self.session_recordings.append(info)
+                self._unreported_recordings.append(info)
+            self.recording = False
+            self._nav_log(
+                f"captured recording download {dest.name} "
+                f"({info.get('size_bytes')} bytes, {info.get('duration_sec')} s)"
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._nav_log(f"download capture failed for {suggested!r}: {exc}")
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            with self._download_lock:
+                self._pending_downloads -= 1
+
+    def _cleanup_download_tmp(self) -> None:
+        DOWNLOAD_TMP_DIR.mkdir(parents=True, exist_ok=True)
+        for item in DOWNLOAD_TMP_DIR.iterdir():
+            try:
+                if item.is_file():
+                    item.unlink()
+            except Exception:
+                continue
 
     def ensure_browser(self) -> None:
         from playwright.sync_api import sync_playwright  # noqa: F401
@@ -321,12 +461,13 @@ class BrowserWorker:
                 pass
             self.context = None
         _ensure_dirs()
+        self._cleanup_download_tmp()
         self.context = self._pw.chromium.launch_persistent_context(
             user_data_dir=str(PROFILE_DIR),
             channel="chrome",
             headless=False,
             accept_downloads=True,
-            downloads_path=str(RECORDINGS_DIR),
+            downloads_path=str(DOWNLOAD_TMP_DIR),
             viewport={"width": 1280, "height": 800},
             locale="ru-RU",
             args=[
@@ -789,17 +930,32 @@ class BrowserWorker:
         return False
 
     def _page_has_compact_call_bar(self, page) -> bool:
-        """Mini 'Групповой звонок' bar on the messenger home (not the full stage)."""
+        """Mini 'Групповой звонок' bar on the messenger home (not the full stage).
+
+        The Telemost home also lists past calls as «Групповой звонок» a few
+        seconds after a call ends, so the caption alone is not proof: a live
+        mini-bar always carries its own hangup control.
+        """
         if page is None:
             return False
-        if self._page_has_visible_name(page, r"Групповой звонок", allow_text=True):
-            return True
-        try:
-            loc = page.get_by_text(re.compile(r"Групповой звонок", re.I)).first
-            if loc.count() > 0 and loc.is_visible():
-                return True
-        except Exception:
-            pass
+        caption = self._page_has_visible_name(page, r"Групповой звонок", allow_text=True)
+        if not caption:
+            try:
+                loc = page.get_by_text(re.compile(r"Групповой звонок", re.I)).first
+                caption = loc.count() > 0 and loc.is_visible()
+            except Exception:
+                caption = False
+        if not caption:
+            return False
+        return bool(self._page_has_live_hangup(page))
+
+    def _page_has_live_hangup(self, page) -> bool:
+        for pat in (r"^Завершить звонок$", r"^Выйти из встречи$", r"^Покинуть встречу$", r"^Положить трубку$"):
+            try:
+                if self._page_has_visible_name(page, pat, allow_text=False):
+                    return True
+            except Exception:
+                continue
         return False
 
     def _has_compact_call_bar(self) -> bool:
@@ -1829,6 +1985,41 @@ class BrowserWorker:
         return result
 
     def create_meeting(self, title: str, auto_record: bool = True) -> dict[str, Any]:
+        previous: list[dict[str, Any]] = []
+        if self._browser_session_alive():
+            try:
+                self._drain_downloads(1.5)
+                busy = self._active_call_session()
+            except Exception:  # noqa: BLE001
+                busy = False
+            if busy:
+                url = self.join_url or self.extract_join_url() or ""
+                where = f" {url}" if url else ""
+                return {
+                    "status": "error",
+                    "code": "meeting_already_active",
+                    "active_join_url": url,
+                    "message": (
+                        f"Сейчас уже идёт встреча{where}. "
+                        "Чтобы создать новую, сначала завершите текущую («покинь встречу») — "
+                        "её запись будет сохранена."
+                    ),
+                }
+            previous = self._take_unreported()
+        with self._download_lock:
+            self.session_recordings = []
+        self.recording = False
+        result = self._create_meeting_impl(title, auto_record=auto_record)
+        if previous and isinstance(result, dict):
+            result["saved_recordings"] = previous
+            names = ", ".join(str(item.get("filename")) for item in previous)
+            links = " ".join(str(item.get("download_url")) for item in previous)
+            result["message"] = (
+                f"{result.get('message') or ''} Запись предыдущей встречи сохранена: {names}. Ссылка: {links}"
+            ).strip()
+        return result
+
+    def _create_meeting_impl(self, title: str, auto_record: bool = True) -> dict[str, Any]:
         token = (os.getenv("YANDEX_TELEMOST_OAUTH_TOKEN") or "").strip()
         if token:
             oauth = self.create_via_oauth(token, title)
@@ -1982,10 +2173,84 @@ class BrowserWorker:
             extra={"oauth_error": oauth_note},
         )
 
-    def start_recording(self) -> dict[str, Any]:
-        self.ensure_browser()
+    def _browser_session_alive(self) -> bool:
+        """True if Chrome is already open in this worker. Never launches a window.
+
+        If the user closed the Chrome window, reset the session state cleanly
+        (keeping already captured recordings for reporting).
+        """
+        context = self.context
+        if context is None:
+            return False
+        try:
+            pages = [p for p in context.pages if not p.is_closed()]
+        except Exception:
+            pages = []
+        if not pages:
+            self._nav_log("Chrome window is closed; resetting browser state")
+            try:
+                context.close()
+            except Exception:
+                pass
+            self.context = None
+            self.page = None
+            self.join_url = None
+            self.recording = False
+            return False
         if self.page is None or self.page.is_closed():
-            return {"status": "error", "message": "Нет открытого окна встречи. Сначала вызовите create_meeting."}
+            self.page = pages[0]
+        return True
+
+    def _active_call_session(self) -> bool:
+        """True if an already-open Chrome has a live Telemost call. Never launches Chrome."""
+        if not self._browser_session_alive():
+            return False
+        try:
+            if self._already_participating() or self._has_compact_call_bar() or self._in_call_ui():
+                return True
+            # «На встрече» is also a presence status that outlives the call:
+            # only trust it on a /j/ meeting tab with a live hangup control.
+            page = self.page
+            if page is not None and not page.is_closed() and "/j/" in (page.url or ""):
+                if self._page_has_visible_name(page, r"На встрече", allow_text=True) and self._page_has_live_hangup(page):
+                    return True
+        except Exception:
+            return False
+        return False
+
+    def _recording_is_active_in_ui(self) -> bool:
+        """Visible in-call recording indicator. No clicks, no Chrome launch."""
+        if not self._browser_session_alive():
+            return False
+        try:
+            if self._has_visible_name(r"Остановить запись на компьютер") or self._has_visible_name(
+                r"Остановить запись"
+            ):
+                return True
+        except Exception:
+            return False
+        return False
+
+    def start_recording(self) -> dict[str, Any]:
+        if not self._active_call_session():
+            return {
+                "status": "error",
+                "code": "no_active_call",
+                "message": "Активного звонка сейчас нет — сначала создайте встречу, чтобы начать запись.",
+            }
+        self._drain_downloads(1.0)
+        if self._recording_is_active_in_ui():
+            self.recording = True
+            return {
+                "status": "ok",
+                "code": "already_recording",
+                "already_recording": True,
+                "message": "В текущем звонке запись уже идёт — повторно включать её не нужно.",
+                "join_url": self.extract_join_url() or self.join_url,
+            }
+        # A stale flag (meeting ended / recording stopped inside Telemost) must
+        # not block a real start in the current call.
+        self.recording = False
         entered = self.enter_active_call(timeout_sec=18.0)
         media = entered.get("media") or self.ensure_mic_and_camera_off()
         if not entered.get("ok"):
@@ -2013,9 +2278,9 @@ class BrowserWorker:
                 self._downloads.clear()
             return {
                 "status": "ok",
+                "code": "already_recording",
                 "message": (
-                    "Локальная запись Телемоста уже идёт. "
-                    "Вызовите stop_recording, чтобы сохранить файл .webm."
+                    "В текущем звонке запись уже идёт — повторно включать её не нужно."
                 ),
                 "join_url": self.extract_join_url() or self.join_url,
                 "microphone": media.get("microphone") if isinstance(media, dict) else None,
@@ -2105,13 +2370,93 @@ class BrowserWorker:
         except Exception:
             return path
 
+    def _recording_result(self, info: dict[str, Any], note: str = "") -> dict[str, Any]:
+        result: dict[str, Any] = {
+            key: info.get(key)
+            for key in ("filename", "path", "size_bytes", "duration_sec", "download_url", "modified")
+            if info.get(key) is not None
+        }
+        result["status"] = "ok"
+        result["recording_saved"] = True
+        saved = (
+            f"Запись сохранена: {info.get('filename')} "
+            f"({info.get('size_bytes')} байт, {info.get('duration_sec')} с). "
+            f"Ссылка: {info.get('download_url')}"
+        )
+        result["message"] = f"{note} {saved}".strip()
+        return result
+
     def stop_recording(self) -> dict[str, Any]:
-        self.ensure_browser()
-        if self.page is None or self.page.is_closed():
-            return {"status": "error", "message": "Нет открытого окна встречи."}
+        alive = self._browser_session_alive()
+        if alive:
+            self._drain_downloads(1.5)
+        captured = self._take_unreported()
+        if not alive:
+            self.recording = False
+            if captured:
+                return self._recording_result(captured[-1], "Окно Chrome уже закрыто, но запись успела сохраниться.")
+            return {
+                "status": "error",
+                "code": "no_active_call",
+                "message": "Активного звонка сейчас нет — останавливать нечего.",
+            }
+        try:
+            active_call = self._active_call_session()
+            ui_recording = bool(active_call and self._recording_is_active_in_ui())
+        except Exception:  # noqa: BLE001
+            active_call, ui_recording = False, False
+        if captured and not ui_recording:
+            self.recording = False
+            return self._recording_result(captured[-1], "Запись уже остановлена в Телемосте и сохранена.")
+        if not active_call:
+            if self.recording:
+                # Meeting ended outside MCP: give Telemost a moment to hand over the file.
+                with self._download_lock:
+                    since = len(self.session_recordings)
+                self._drain_downloads(8.0, want_new_since=since)
+                late = self._take_unreported()
+                self.recording = False
+                if late:
+                    return self._recording_result(late[-1], "Звонок уже завершён, запись сохранена.")
+                return {
+                    "status": "error",
+                    "code": "call_ended_no_file",
+                    "message": "Звонок уже завершён, а файл записи от Телемоста не поступил — сохранять нечего.",
+                }
+            return {
+                "status": "error",
+                "code": "no_active_call",
+                "message": "Активного звонка сейчас нет — останавливать нечего.",
+            }
+        if not ui_recording and not self.recording:
+            return {
+                "status": "error",
+                "code": "recording_not_active",
+                "message": "В текущем звонке запись сейчас не включена — останавливать нечего.",
+            }
+        try:
+            return self._stop_recording_via_ui()
+        except Exception as exc:  # noqa: BLE001
+            self._nav_log(f"stop_recording failed: {exc}")
+            late = self._take_unreported()
+            if late:
+                self.recording = False
+                return self._recording_result(late[-1])
+            if not self._browser_session_alive():
+                return {
+                    "status": "error",
+                    "code": "no_active_call",
+                    "message": "Окно Chrome закрылось во время остановки записи — файл не получен.",
+                }
+            return {"status": "error", "message": f"Не удалось остановить запись: {exc}"}
+
+    def _stop_recording_via_ui(self) -> dict[str, Any]:
+        with self._download_lock:
+            before_count = len(self.session_recordings)
+        before_files = self._snapshot_webm()
         self.enter_active_call(timeout_sec=10.0)
-        self._dismiss_popovers()
-        before = self._snapshot_webm()
+        self._dismiss_invite_link_popup()
+        self._dismiss_status_menu()
         stopped = self.click_label(STOP_LABELS, timeout_ms=2000)
         if not stopped:
             # Official path: hover the «Запись» toolbar button, then «Остановить».
@@ -2128,37 +2473,49 @@ class BrowserWorker:
             time.sleep(0.25)
             stopped = self.click_label(STOP_LABELS + [r"Остановить запись", r"Stop recording"], timeout_ms=2500)
         if not stopped:
+            # Maybe Telemost already finished the recording on its own.
+            self._drain_downloads(5.0, want_new_since=before_count)
+            late = self._take_unreported()
+            if late:
+                self.recording = False
+                return self._recording_result(late[-1], "Запись уже была остановлена в Телемосте и сохранена.")
+            if not self._recording_is_active_in_ui():
+                self.recording = False
+                return {
+                    "status": "error",
+                    "code": "recording_not_active",
+                    "message": "В текущем звонке запись сейчас не включена — останавливать нечего.",
+                }
             shot = self.screenshot("stop_button_missing")
             return {
                 "status": "error",
-                "message": "Не нашёл кнопку «Остановить запись». Скриншот сохранён.",
+                "message": "Запись идёт, но нажать «Остановить запись» не удалось. Скриншот сохранён.",
                 "debug_screenshot": shot,
                 "url": self.page.url if self.page else None,
                 "visible_controls": self._visible_button_texts(),
             }
         # Telemost may show a save / ready dialog
         self.click_label([r"Сохранить", r"Скачать", r"Готово", r"Save", r"Download"], timeout_ms=2000)
-        path = self._wait_for_new_webm(before, timeout=90)
+        self._drain_downloads(60.0, want_new_since=before_count)
+        new = self._take_unreported()
         self.recording = False
-        if path is None:
-            shot = self.screenshot("stop_no_file")
-            return {
-                "status": "error",
-                "message": (
-                    "Запись остановлена, но .webm не появился в labs/ML-HW13/recordings/ "
-                    "и в папке Загрузки за 90 секунд."
-                ),
-                "debug_screenshot": shot,
-            }
-        path = self.import_to_recordings(path)
-        info = describe_recording(path)
-        info["status"] = "ok"
-        info["message"] = (
-            f"Запись сохранена: {info['filename']} "
-            f"({info.get('size_bytes')} байт, {info.get('duration_sec')} с). "
-            f"Ссылка: {info['download_url']}"
-        )
-        return info
+        if new:
+            return self._recording_result(new[-1])
+        # Last resort: Chrome saved into the user's Downloads folder.
+        for candidate in list_webm_files():
+            if str(candidate.resolve()) in before_files:
+                continue
+            dest = self.import_to_recordings(candidate)
+            info = describe_recording(dest)
+            with self._download_lock:
+                self.session_recordings.append(info)
+            return self._recording_result(info)
+        shot = self.screenshot("stop_no_file")
+        return {
+            "status": "error",
+            "message": "Запись остановлена, но файл .webm от Телемоста не поступил за 60 секунд.",
+            "debug_screenshot": shot,
+        }
 
     def _is_meeting_tab_url(self, url: str | None) -> bool:
         u = url or ""
@@ -2246,9 +2603,52 @@ class BrowserWorker:
         }
 
     def leave_meeting(self) -> dict[str, Any]:
+        closed = (
+            "Встреча завершена, окно Chrome закрыто. "
+            "Профиль входа в Яндекс сохранён для следующей встречи."
+        )
+        if not self._browser_session_alive():
+            captured = self._take_unreported()
+            self.recording = False
+            self.join_url = None
+            if captured:
+                result = self._recording_result(captured[-1], "Окно Chrome уже было закрыто.")
+                result.update({"browser_closed": True, "recording": dict(captured[-1])})
+                return result
+            return {
+                "status": "error",
+                "code": "no_active_call",
+                "message": "Активного звонка сейчас нет.",
+            }
+
+        recording_info: dict[str, Any] | None = None
+        recording_error: str | None = None
         left = False
-        if self.context is not None and self.page is not None and not self.page.is_closed():
-            try:
+        try:
+            self._drain_downloads(1.5)
+            active_call = self._active_call_session()
+            ui_recording = bool(active_call and self._recording_is_active_in_ui())
+            self._nav_log(
+                f"leave_meeting state: active_call={active_call} ui_recording={ui_recording} "
+                f"flag={self.recording} unreported={len(self._unreported_recordings)}"
+            )
+            if ui_recording or (self.recording and not self._has_unreported()):
+                self._nav_log("leave_meeting stopping recording before hangup")
+                rec = self.stop_recording()
+                if rec.get("status") == "ok" and rec.get("download_url"):
+                    recording_info = rec
+                elif rec.get("code") in {"recording_not_active", "no_active_call"}:
+                    pass
+                else:
+                    recording_error = str(rec.get("message") or "не удалось сохранить запись")
+            if recording_info is None:
+                captured = self._take_unreported()
+                if captured:
+                    recording_info = self._recording_result(captured[-1])
+                    recording_error = None
+            still_active = self._active_call_session()
+            self._nav_log(f"leave_meeting before hangup: still_active={still_active}")
+            if still_active:
                 self.enter_active_call(timeout_sec=8.0)
                 self._dismiss_popovers()
                 left = bool(self.click_label(LEAVE_LABELS, timeout_ms=2500))
@@ -2258,18 +2658,115 @@ class BrowserWorker:
                     left = bool(self.click_label(LEAVE_LABELS, timeout_ms=2000))
                 if not left:
                     self._hangup_compact_call()
-            except Exception as exc:  # noqa: BLE001
-                self._nav_log(f"leave_meeting UI hangup failed: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            self._nav_log(f"leave_meeting UI step failed: {exc}")
+        # Hanging up while Telemost still records makes it hand over the file.
+        try:
+            if self._browser_session_alive():
+                self._drain_downloads(4.0 if (self.recording or recording_error) else 1.0)
+                late = self._take_unreported()
+                if late and recording_info is None:
+                    recording_info = self._recording_result(late[-1])
+                    recording_error = None
+        except Exception:  # noqa: BLE001
+            pass
+        earlier = None
+        if recording_info is None and self.session_recordings:
+            earlier = self.session_recordings[-1]
         shutdown = self._shutdown_browser()
-        return {
+        result: dict[str, Any] = {
             "status": "ok",
-            "message": (
-                "Встреча завершена, окно Chrome закрыто. "
-                "Профиль входа в Яндекс сохранён для следующей встречи."
-            ),
             "left_via_button": bool(left),
             "browser_closed": True,
+            "recording_saved": bool(recording_info),
             **shutdown,
+        }
+        if recording_info:
+            for key in ("filename", "path", "size_bytes", "duration_sec", "download_url", "modified"):
+                if recording_info.get(key) is not None:
+                    result[key] = recording_info[key]
+            result["recording"] = {
+                key: recording_info.get(key)
+                for key in ("filename", "path", "size_bytes", "duration_sec", "download_url", "modified")
+                if recording_info.get(key) is not None
+            }
+            result["message"] = (
+                f"{closed} "
+                f"Запись сохранена: {recording_info.get('filename')} "
+                f"({recording_info.get('size_bytes')} байт, {recording_info.get('duration_sec')} с). "
+                f"Ссылка: {recording_info.get('download_url')}"
+            )
+        elif earlier:
+            result["message"] = f"{closed} Запись этой встречи уже сохранена ранее: {earlier.get('filename')}."
+        elif recording_error:
+            result["recording_error"] = recording_error
+            result["message"] = f"{closed} Не удалось сохранить запись: {recording_error}"
+        else:
+            result["message"] = closed
+        return result
+
+    def debug_call_probe(self) -> dict[str, Any]:
+        """TEST ONLY: report every call-state heuristic without clicking anything."""
+        if not self._browser_session_alive():
+            return {"alive": False}
+        out: dict[str, Any] = {"alive": True, "pages": self._page_urls()}
+        for name, fn in (
+            ("in_call_ui", self._in_call_ui),
+            ("compact_bar", self._has_compact_call_bar),
+            ("recording_ui", self._recording_is_active_in_ui),
+        ):
+            try:
+                out[name] = bool(fn())
+            except Exception as exc:  # noqa: BLE001
+                out[name] = f"err {exc}"
+        page = self.page
+        try:
+            out["na_vstreche_text"] = bool(self._page_has_visible_name(page, r"На встрече", allow_text=True))
+        except Exception as exc:  # noqa: BLE001
+            out["na_vstreche_text"] = f"err {exc}"
+        try:
+            out["gruppovoy_text"] = bool(self._page_has_visible_name(page, r"Групповой звонок", allow_text=True))
+        except Exception as exc:  # noqa: BLE001
+            out["gruppovoy_text"] = f"err {exc}"
+        try:
+            out["buttons"] = self._visible_button_texts()[:80]
+        except Exception as exc:  # noqa: BLE001
+            out["buttons"] = f"err {exc}"
+        try:
+            out["body_snippets"] = [
+                line for line in (page.inner_text("body", timeout=3000) or "").splitlines()
+                if re.search(r"звонок|встреч|запис", line, re.I)
+            ][:40]
+        except Exception as exc:  # noqa: BLE001
+            out["body_snippets"] = f"err {exc}"
+        return out
+
+    def debug_end_meeting_in_ui(self) -> dict[str, Any]:
+        """TEST ONLY: end the call from the Telemost page itself, like a user would.
+
+        Does not touch MCP recording state — simulates «Завершить встречу для всех».
+        """
+        if not self._active_call_session():
+            return {"status": "error", "message": "Нет активного звонка."}
+        self.enter_active_call(timeout_sec=8.0)
+        first = self.click_label(
+            [r"Выйти из встречи", r"Покинуть встречу", r"Завершить звонок", r"Завершить встречу"],
+            timeout_ms=2500,
+        )
+        time.sleep(1.2)
+        visible = self._visible_button_texts()
+        second = self.click_label(
+            [r"Завершить встречу для всех", r"Завершить для всех", r"End for everyone", r"End meeting for all"],
+            timeout_ms=2000,
+        )
+        time.sleep(0.5)
+        self._nav_log(f"debug_end_meeting_in_ui first={first!r} end_for_all={second!r}")
+        return {
+            "status": "ok",
+            "first_click": bool(first),
+            "end_for_all": bool(second),
+            "visible_after_first": visible[:30],
+            "pages": self._page_urls(),
         }
 
 
@@ -2349,10 +2846,12 @@ def create_meeting(title: str = "AI-HR интервью", auto_record: bool = Tr
     structured_output=False,
     name="start_recording",
     description=(
-        "В активной вкладке встречи включает встроенную запись Телемоста "
-        "«Записать на компьютер» (меню «Ещё»). Записывается только сам звонок; "
-        "демонстрацию экрана не включает. Для новой встречи обычно не нужен: "
-        "create_meeting уже запускает запись сам. "
+        "Включает запись текущего активного звонка («Записать на компьютер»). "
+        "Сначала проверяет, есть ли открытый звонок в уже запущенном Chrome — "
+        "новое окно не открывает. Если звонка нет, возвращает "
+        "«Активного звонка сейчас нет — сначала создайте встречу, чтобы начать запись.» "
+        "Если запись уже идёт, сообщает об этом и не включает её повторно. "
+        "Для новой встречи обычно не нужен: create_meeting уже запускает запись сам. "
         "Start in-service Telemost local call recording (no screen share)."
     ),
 )
@@ -2364,10 +2863,13 @@ def start_recording() -> str:
     structured_output=False,
     name="stop_recording",
     description=(
-        "Останавливает запись Телемоста, ждёт появления файла .webm в "
-        "labs/ML-HW13/recordings/ (или в Загрузках), проверяет размер и длительность "
-        "через ffprobe и возвращает filename, path, size_bytes, duration_sec, download_url. "
-        "Stop recording and return the saved .webm metadata."
+        "Останавливает запись текущего активного звонка и сохраняет файл .webm. "
+        "Сначала проверяет, есть ли открытый звонок в уже запущенном Chrome — "
+        "новое окно не открывает. Если звонка нет: "
+        "«Активного звонка сейчас нет — останавливать нечего.» "
+        "Если в звонке запись не включена: "
+        "«В текущем звонке запись сейчас не включена — останавливать нечего.» "
+        "Stop Telemost recording and save the .webm file."
     ),
 )
 def stop_recording() -> str:
@@ -2387,7 +2889,19 @@ def list_recordings() -> str:
     _ensure_dirs()
     items = [describe_recording(p) for p in list_webm_files()]
     # Prefer files already in the lab folder; still list Downloads fallbacks
-    return _ok(count=len(items), recordings=items)
+    if not items:
+        return _ok(count=0, recordings=[], message="Сохранённых записей пока нет.")
+    lines = [
+        f"{item['filename']} ({item.get('duration_sec')} с) — {item['download_url']}"
+        for item in items[:10]
+    ]
+    message = f"Сохранённые записи ({len(items)}):\n" + "\n".join(lines)
+    if len(items) > 10:
+        message += f"\n… и ещё {len(items) - 10}."
+    # Compact payload (newest 10, no local paths) so Qwen stays within num_ctx 4096.
+    keep = ("filename", "size_bytes", "duration_sec", "download_url", "modified")
+    compact = [{k: item.get(k) for k in keep if item.get(k) is not None} for item in items[:10]]
+    return _ok(count=len(items), recordings=compact, message=message)
 
 
 @mcp.tool(
@@ -2405,6 +2919,11 @@ def get_latest_recording() -> str:
         return _ok(found=False, message="Записей пока нет.")
     info = describe_recording(files[0])
     info["found"] = True
+    info["message"] = (
+        f"Последняя запись: {info['filename']} "
+        f"({info.get('size_bytes')} байт, {info.get('duration_sec')} с). "
+        f"Ссылка: {info['download_url']}"
+    )
     return _ok(**info)
 
 
@@ -2412,12 +2931,37 @@ def get_latest_recording() -> str:
     structured_output=False,
     name="leave_meeting",
     description=(
-        "Корректно покидает текущую встречу Телемоста (кнопка «Покинуть встречу») "
-        "и сбрасывает состояние сессии. Leave the active Telemost meeting."
+        "Покидает текущую встречу Телемоста. Если запись ещё идёт, сначала "
+        "останавливает её и дожидается файла .webm в labs/ML-HW13/recordings/, "
+        "затем нажимает «Покинуть встречу» и закрывает Chrome. "
+        "В ответе возвращает filename, path, size_bytes, duration_sec и "
+        "download_url вида /api/hw13/recordings/<файл>.webm. "
+        "Если Chrome уже закрыт или звонка нет — не открывает новое окно и "
+        "возвращает «Активного звонка сейчас нет.» "
+        "Leave the active Telemost meeting (auto-saves recording first)."
     ),
 )
 def leave_meeting() -> str:
     return _run("leave_meeting")
+
+
+if os.getenv("TELEMOST_DEBUG_TOOLS") == "1":
+
+    @mcp.tool(
+        structured_output=False,
+        name="debug_end_meeting_in_ui",
+        description="ТОЛЬКО ДЛЯ ТЕСТОВ: завершает звонок кнопками Телемоста, минуя MCP stop/leave.",
+    )
+    def debug_end_meeting_in_ui() -> str:
+        return _run("debug_end_meeting_in_ui")
+
+    @mcp.tool(
+        structured_output=False,
+        name="debug_call_probe",
+        description="ТОЛЬКО ДЛЯ ТЕСТОВ: показывает признаки активного звонка, ничего не нажимая.",
+    )
+    def debug_call_probe() -> str:
+        return _run("debug_call_probe")
 
 
 def main() -> None:

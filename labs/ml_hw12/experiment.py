@@ -11,9 +11,9 @@ from time import perf_counter
 
 from .chunks import load_store, repo_root
 from .config import (
-    ANSWER_LIMIT, BM25_B, BM25_K1, BUDGET, EMBEDDINGS, GROUP_TOKENS, METHODS,
-    N_CANDIDATES, PROJECT_GENERATOR, RRF_C, SELECTED_K, TEMPERATURE, TOP_GROUPS,
-    TOP_K_VALUES, TRACE_QUESTIONS, TUNING_QUESTIONS,
+    ANSWER_LIMIT, BM25_B, BM25_K1, BUDGET, CHARS_PER_TOKEN, EMBEDDINGS, GROUP_TOKENS, METHODS,
+    N_CANDIDATES, NUM_CTX, PROJECT_GENERATOR, PROMPT_LIMIT, RRF_C, SELECTED_K, TEMPERATURE,
+    TOP_GROUPS, TOP_K_VALUES, TUNING_QUESTIONS,
 )
 from .evaluate import answer_score, chunks_by_ids, fact_coverage
 from .labels import assert_labels, relevant_chunk_ids, subcorpus
@@ -91,9 +91,15 @@ def retrieval_table(prepared, split):
 
 def choose_method(dev_rows):
     """Выбор только по dev: nDCG@5, затем Recall@5, затем время поиска."""
+    summary = retrieval_summary(dev_rows)
+    return summary[0]["method"], summary
+
+
+def retrieval_summary(rows):
+    """Средние метрики трёх методов при k = 5 по вопросам с ответом, лучший nDCG@5 первым."""
     summary = []
     for method in METHODS:
-        part = [row for row in dev_rows if row["method"] == method and row["k"] == SELECTED_K]
+        part = [row for row in rows if row["method"] == method and row["k"] == SELECTED_K]
         means = mean_metrics(part)
         seconds = [row["seconds"] for row in part]
         summary.append({
@@ -105,7 +111,7 @@ def choose_method(dev_rows):
             "seconds": sum(seconds) / len(seconds) if seconds else None,
         })
     summary.sort(key=lambda row: (-(row["ndcg"] or -1), -(row["recall"] or -1), row["seconds"] or 0))
-    return summary[0]["method"], summary
+    return summary
 
 
 def explain_manual(check):
@@ -208,6 +214,7 @@ def _score_run(question, run, store):
         "prompt_tokens": run.prompt_tokens,
         "completion_tokens": run.completion_tokens,
         "stop": run.stop_reason,
+        "truncated": bool(run.truncated),
     }
 
 
@@ -262,9 +269,10 @@ def run_test_answers(prepared, generator, method, max_calls):
             print(f"{title} · {question.id} · поисков {run.searches} · {run.seconds:.1f} с", flush=True)
             runs.append(run)
             table.append(_score_run(question, run, prepared["store"]))
-            if title == "RAG повторный поиск" and question.id in TRACE_QUESTIONS:
+            if title == "RAG повторный поиск":
                 traces.append({
                     "question_id": question.id,
+                    "searches": run.searches,
                     "question": question.text,
                     "expected": question.expected,
                     "stop_reason": run.stop_reason,
@@ -367,42 +375,112 @@ def explain_cases(found):
     ]
 
 
-def conclusion(method, calls, dev_summary, test_rows):
-    dev = {row["method"]: row for row in dev_summary}
-    test_means = []
-    for variant in ("LongRAG ML-HW11", "RAG один поиск", "RAG повторный поиск"):
+METHOD_NAMES = {"bm25": "BM25", "dense": "dense (MiniLM + FAISS)", "hybrid": "гибридный RRF"}
+VARIANTS = ("LongRAG ML-HW11", "RAG один поиск", "RAG повторный поиск")
+
+
+def variant_stats(test_rows):
+    stats = {}
+    for variant in VARIANTS:
         part = [row for row in test_rows if row["variant"] == variant]
         answerable = [row for row in part if row["coverage_total"]]
-        test_means.append((
-            variant,
-            sum(row["score"] for row in part) / len(part),
-            sum(row["seconds"] for row in part) / len(part),
-            sum(row["searches"] for row in part) / len(part),
-            (sum(row["coverage_hit"] for row in answerable) / sum(row["coverage_total"] for row in answerable))
-            if answerable else None,
-        ))
-    chosen = next(item for item in test_means if item[0] == "RAG один поиск")
-    repeat = next(item for item in test_means if item[0] == "RAG повторный поиск")
-    control = next(item for item in test_means if item[0] == "LongRAG ML-HW11")
-    winner = max(test_means, key=lambda item: (item[1], -item[2]))
+        stats[variant] = {
+            "n": len(part),
+            "score": sum(row["score"] for row in part) / len(part),
+            "seconds": sum(row["seconds"] for row in part) / len(part),
+            "searches": sum(row["searches"] for row in part) / len(part),
+            "prompt": sum(row["prompt_tokens"] for row in part) / len(part),
+            "prompt_max": max(row["prompt_tokens"] for row in part),
+            "second_search": sum(1 for row in part if row["searches"] > 1),
+            "truncated": sum(1 for row in part if row.get("truncated")),
+            "coverage": (
+                sum(row["coverage_hit"] for row in answerable) / sum(row["coverage_total"] for row in answerable)
+                if answerable else None
+            ),
+        }
+    return stats
+
+
+def conclusion(method, calls, dev_summary, test_rows, test_summary=None, generator=None):
+    """Текст вывода из чисел прогона. Названия методов, счётчики и сравнения не заготовлены заранее."""
+    dev = {row["method"]: row for row in dev_summary}
+    name = METHOD_NAMES.get(method, method)
+    stats = variant_stats(test_rows)
+    control, single, repeat = (stats[variant] for variant in VARIANTS)
+    model = getattr(generator, "name", PROJECT_GENERATOR)
+    context = getattr(generator, "context", NUM_CTX)
+
     def percent(value):
         return "нет данных" if value is None else f"{value:.0%}"
 
     sentences = [
-        f"После ML-HW11 контрольным остался LongRAG (группы до {GROUP_TOKENS} токенов, {TOP_GROUPS} групп, температура {TEMPERATURE}): на восьми test-вопросах его средний балл {control[1]:.2f}, среднее время {control[2]:.1f} с.",
-        f"На dev-вопросах с известным ответом лучший nDCG@5 у метода {method}: {dev[method]['ndcg']:.3f}. Его и зафиксировали для обычной RAG с top_k = {SELECTED_K}.",
-        f"Обычная RAG с этим поиском набрала {chosen[1]:.2f} балла за {chosen[2]:.1f} с. Повторный поиск с лимитом {calls} набрал {repeat[1]:.2f} балла, в среднем {repeat[3]:.2f} поиска и {repeat[2]:.1f} с.",
         (
-            "Дополнительные поиски подняли средний балл, поэтому для вопросов с несколькими фактами повторный режим полезен."
-            if repeat[1] > chosen[1] + 0.05
-            else "Дополнительные поиски не подняли средний балл относительно одного вызова, поэтому как режим по умолчанию оставляем однократный поиск."
-            if repeat[1] + 0.05 < chosen[1]
-            else "Повторный поиск почти не изменил средний балл, зато увеличил время. Для проекта по умолчанию достаточно одного поиска, повторный остаётся переключателем в чате."
+            f"Ответы построены моделью {model} через Ollama с окном num_ctx = {context} (локальная видеокарта; "
+            f"окно не увеличивалось). В окно входят запрос и ответ, поэтому вход ограничен {BUDGET} токенами "
+            f"(оценка {CHARS_PER_TOKEN} символа на токен), на ответ отведено до {ANSWER_LIMIT} токенов, "
+            f"то есть запрос не длиннее {PROMPT_LIMIT} токенов. Фрагменты, не поместившиеся в бюджет, "
+            "отбрасываются самим кодом, а не молча обрезаются Ollama; перед каждым вызовом это проверяется."
         ),
-        f"Покрытие обязательных фактов в контексте обычной RAG — {percent(chosen[4])}, у повторного поиска — {percent(repeat[4])}, у LongRAG — {percent(control[4])}. Считается по шести test-вопросам, на которые в корпусе есть ответ.",
-        f"По среднему баллу впереди {winner[0]} ({winner[1]:.2f}), при этом его ответ занимает {winner[2]:.1f} с. Однократный гибридный поиск занимает {chosen[2]:.1f} с и уже помещает в контекст большую часть фактов. Повторный режим на test не сделал дополнительных запросов и балл не поднял, поэтому в чате по умолчанию остаётся один гибридный поиск. LongRAG сохраняется как контрольный режим. Прежние базовая RAG, LongRAG и LightRAG в чате тоже остаются.",
-        "Метрики поиска и баллы ответов относятся к размеченному подкорпусу резюме и к генератору этого прогона. На другой базе их нужно собирать заново.",
+        (
+            f"Контрольный LongRAG (группы до {GROUP_TOKENS} токенов вместо 2000 из ML-HW11 — уменьшены под окно "
+            f"{context}, до {TOP_GROUPS} групп, температура {TEMPERATURE}) на восьми test-вопросах набрал "
+            f"{control['score']:.2f}, в среднем {control['seconds']:.1f} с и {control['prompt']:.0f} токенов входа "
+            f"(максимум {control['prompt_max']}). У обычной RAG вход в среднем {single['prompt']:.0f} токенов."
+        ),
+        f"На dev-вопросах с известным ответом лучший nDCG@5 у метода «{name}»: {dev[method]['ndcg']:.3f}. Его и зафиксировали для обычной RAG с top_k = {SELECTED_K}.",
     ]
+    if test_summary:
+        best = max(test_summary, key=lambda row: (row["ndcg"] or -1, row["recall"] or -1))
+        mine = next(row for row in test_summary if row["method"] == method)
+        if best["method"] == method:
+            sentences.append(
+                f"На test по nDCG@5 выбранный на dev метод тоже лучший: {mine['ndcg']:.3f}, Recall@5 {mine['recall']:.3f}."
+            )
+        else:
+            best_name = METHOD_NAMES.get(best["method"], best["method"])
+            sentences.append(
+                f"На test по nDCG@5 впереди «{best_name}» ({best['ndcg']:.3f}, Recall@5 {best['recall']:.3f}), "
+                f"а выбранный на dev «{name}» даёт {mine['ndcg']:.3f} (Recall@5 {mine['recall']:.3f}). "
+                "Метод выбирался только по dev и после просмотра test не менялся. Вопросов с ответом всего "
+                "шесть, поэтому такое расхождение скорее признак малой выборки, чем доказательство."
+            )
+    sentences.append(
+        f"Обычная RAG с этим поиском набрала {single['score']:.2f} балла за {single['seconds']:.1f} с. "
+        f"Повторный поиск с лимитом {calls} набрал {repeat['score']:.2f} балла, в среднем {repeat['searches']:.2f} "
+        f"поиска и {repeat['seconds']:.1f} с; второй поиск понадобился в {repeat['second_search']} "
+        f"из {repeat['n']} ответов."
+    )
+    if repeat["second_search"] == 0:
+        sentences.append(
+            "Модель ни разу не запросила второй поиск, поэтому повторный режим по сути совпал с однократным."
+        )
+    elif repeat["score"] > single["score"] + 0.05:
+        sentences.append("Дополнительные поиски подняли средний балл, поэтому для вопросов с несколькими фактами повторный режим полезен.")
+    elif repeat["score"] + 0.05 < single["score"]:
+        sentences.append("Дополнительные поиски не подняли средний балл относительно одного вызова.")
+    else:
+        sentences.append("Повторный поиск почти не изменил средний балл, а время увеличил.")
+    sentences.append(
+        f"Покрытие обязательных фактов в контексте обычной RAG — {percent(single['coverage'])}, у повторного поиска — "
+        f"{percent(repeat['coverage'])}, у LongRAG — {percent(control['coverage'])}. Считается по шести "
+        "test-вопросам, на которые в корпусе есть ответ."
+    )
+    winner = max(stats.items(), key=lambda item: (item[1]["score"], -item[1]["seconds"]))
+    default = "повторный поиск" if repeat["score"] > single["score"] + 0.05 else "один поиск"
+    sentences.append(
+        f"По среднему баллу впереди «{winner[0]}» ({winner[1]['score']:.2f}), его ответ занимает "
+        f"{winner[1]['seconds']:.1f} с; обычная RAG — {single['seconds']:.1f} с. "
+        f"По этим числам режимом по умолчанию остаётся {default}. LongRAG сохраняется как контрольный режим. "
+        "Прежние базовая RAG, LongRAG и LightRAG в чате тоже остаются."
+    )
+    cut = control["truncated"] + single["truncated"] + repeat["truncated"]
+    sentences.append(
+        f"Ни один из 24 ответов не упёрся в лимит {ANSWER_LIMIT} токенов." if cut == 0
+        else f"{cut} из 24 ответов упёрлись в лимит {ANSWER_LIMIT} токенов и оборваны — их надо перечитать."
+    )
+    sentences.append(
+        "Метрики поиска и баллы ответов относятся к размеченному подкорпусу резюме и к генератору этого прогона. На другой базе их нужно собирать заново."
+    )
     return sentences
 
 
@@ -451,7 +529,7 @@ def save_preparation(prepared, folder):
     save_csv(folder / "questions.csv", questions)
 
 
-def config_payload(prepared, generator, method, calls, dev_summary):
+def config_payload(prepared, generator, method, calls, dev_summary, test_summary=None):
     return {
         "corpus": "ML-HW11 resumes.csv, 400 резюме",
         "chunking": "фрагменты longrag_chunks-256 из indices.zip, не более 256 токенов Qwen",
@@ -466,14 +544,18 @@ def config_payload(prepared, generator, method, calls, dev_summary):
         "generator": getattr(generator, "name", PROJECT_GENERATOR),
         "project_generator": PROJECT_GENERATOR,
         "temperature": TEMPERATURE,
+        "num_ctx": getattr(generator, "context", NUM_CTX),
         "answer_limit": getattr(generator, "answer_limit", ANSWER_LIMIT),
+        "prompt_limit": PROMPT_LIMIT,
         "budget": BUDGET,
+        "chars_per_token": CHARS_PER_TOKEN,
         "chosen_method": method,
         "top_k": SELECTED_K,
         "max_search_calls": calls,
         "control": {"group_tokens": GROUP_TOKENS, "top_groups": TOP_GROUPS, "temperature": TEMPERATURE},
         "index_seconds": prepared["index_seconds"],
         "dev_summary": dev_summary,
+        "test_summary": test_summary,
         "versions": library_versions(),
         "answer_cache": False,
     }

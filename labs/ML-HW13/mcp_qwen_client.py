@@ -42,6 +42,17 @@ SYSTEM_PROMPT = (
     "Если recording_started=false — явно сообщи, что автоматическая запись не началась.\n"
     "— Остановка записи: по команде пользователя вызови stop_recording. "
     "В ответе укажи путь к файлу и ссылку вида /api/hw13/recordings/<файл>.webm.\n"
+    "— Если start_recording, stop_recording или leave_meeting вернули, что активного "
+    "звонка нет или что запись не включена / уже идёт, передай это сообщение "
+    "пользователю как есть, без советов нажимать кнопки в интерфейсе и без "
+    "выдуманных инструкций.\n"
+    "— Если просят покинуть встречу или завершить звонок: вызови leave_meeting. "
+    "Отдельный stop_recording перед выходом не нужен: если запись ещё идёт, "
+    "инструмент сам остановит её, дождётся файла .webm и вернёт ссылку "
+    "вида /api/hw13/recordings/<файл>.webm — укажи её в ответе без изменений.\n"
+    "— «Покажи записи» / «список записей» → list_recordings; «последняя запись» → get_latest_recording. "
+    "Ссылки /api/hw13/recordings/<файл>.webm возвращай без изменений.\n"
+    "— Если create_meeting сообщил, что встреча уже идёт, передай это как есть и не создавай новую.\n"
     "— Отвечай кратко, официально и по-русски."
 )
 
@@ -171,6 +182,9 @@ def format_tool_trace_answer(trace: list[dict[str, Any]]) -> str:
         message = (data.get("message") or "").strip()
         join = data.get("join_url")
         download = data.get("download_url")
+        if data.get("code") in PRECHECK_CODES and message:
+            parts.append(message)
+            continue
         if join:
             body = message or f"Инструмент {name} выполнен."
             if join not in body:
@@ -194,12 +208,45 @@ def format_tool_trace_answer(trace: list[dict[str, Any]]) -> str:
                 body = f"{body}\nФайл: {download}".strip()
             parts.append(body)
             continue
+        if data.get("code") in PRECHECK_CODES or any(hint in message for hint in PRECHECK_HINTS):
+            parts.append(message)
+            continue
         if status == "error" or step.get("error"):
             parts.append(f"Ошибка {name}: {message or step.get('error') or step.get('result') or 'неизвестно'}")
             continue
         parts.append(message or f"{name}: выполнено.")
     text = "\n\n".join(p for p in parts if p).strip()
     return text or "Инструменты MCP выполнены, но текстовый результат пуст."
+
+
+
+PRECHECK_CODES = {
+    "no_active_call",
+    "recording_not_active",
+    "already_recording",
+    "call_ended_no_file",
+    "meeting_already_active",
+}
+PRECHECK_HINTS = (
+    "Активного звонка сейчас нет",
+    "запись сейчас не включена",
+    "запись уже идёт",
+)
+
+
+def prefer_precheck_messages(answer: str, trace: list[dict[str, Any]]) -> str:
+    """Relay start/stop pre-check messages as-is, without extra Qwen advice."""
+    for step in trace or []:
+        data = _parse_tool_payload(step.get("result"))
+        message = (data.get("message") or "").strip()
+        code = data.get("code")
+        if code in PRECHECK_CODES and message:
+            return message
+        if step.get("name") not in {"start_recording", "stop_recording", "leave_meeting"}:
+            continue
+        if any(hint in message for hint in PRECHECK_HINTS):
+            return message
+    return answer or ""
 
 
 def apply_recording_notice(answer: str, trace: list[dict[str, Any]]) -> str:
@@ -212,8 +259,10 @@ def apply_recording_notice(answer: str, trace: list[dict[str, Any]]) -> str:
     for step in trace or []:
         if step.get("name") != "create_meeting":
             continue
-        created = True
         data = _parse_tool_payload(step.get("result"))
+        if data.get("code") in PRECHECK_CODES or (data.get("status") == "error" and not data.get("join_url")):
+            continue
+        created = True
         if data.get("recording_started"):
             started = True
             warning = (data.get("recording_warning") or RECORDING_WARNING).strip()
@@ -241,16 +290,23 @@ def infer_fallback_tool(user_message: str, trace: list[dict[str, Any]]) -> tuple
     if any(k in text for k in ("создай встреч", "создать встреч", "новую встреч", "создай видеовстреч", "создать видеовстреч")):
         if "create_meeting" not in used:
             return "create_meeting", {"title": "AI-HR интервью"}
-    if any(k in text for k in ("останови запись", "остановить запись", "стоп запись", "stop recording")):
+    if any(k in text for k in (
+        "останови запись", "остановить запись", "стоп запись", "stop recording",
+        "закончи запись", "закончить запись", "выключи запись", "выключить запись",
+    )):
         if "stop_recording" not in used:
             return "stop_recording", {}
     if any(k in text for k in ("начни запись", "начать запись", "запусти запись", "start recording")):
         if "start_recording" not in used:
             return "start_recording", {}
-    if any(k in text for k in ("покинь встреч", "выйти из встреч", "заверши встреч", "leave meeting")):
+    if any(k in text for k in (
+        "покинь встреч", "выйти из встреч", "заверши встреч", "завершить встреч",
+        "заверши звонок", "завершить звонок", "закончи звонок", "закончить звонок",
+        "покинь звонок", "выйти из звонка", "leave meeting",
+    )):
         if "leave_meeting" not in used:
             return "leave_meeting", {}
-    if any(k in text for k in ("список запис", "какие запис", "последн")) and "list_recordings" not in used and "get_latest_recording" not in used:
+    if any(k in text for k in ("список запис", "какие запис", "последн", "покажи запис", "мои запис", "все запис")) and "list_recordings" not in used and "get_latest_recording" not in used:
         return "list_recordings", {}
     return None
 
@@ -298,6 +354,41 @@ def _parse_args(raw: Any) -> dict[str, Any]:
     return {}
 
 
+MODEL_TOOL_TEXT_LIMIT = 1800
+_MODEL_DROP_KEYS = {"path", "pages", "pages_before_close", "join_tabs", "visible_after_first", "buttons", "body_snippets"}
+
+
+def compact_tool_text_for_model(text: str) -> str:
+    """Shrink a tool result before it goes back to Qwen (num_ctx stays 4096).
+
+    The full result is still kept in tool_trace for the backend/UI.
+    """
+    if len(text or "") <= MODEL_TOOL_TEXT_LIMIT:
+        return text
+    try:
+        data = json.loads(text)
+    except Exception:  # noqa: BLE001
+        return text[:MODEL_TOOL_TEXT_LIMIT] + "…"
+    if not isinstance(data, dict):
+        return text[:MODEL_TOOL_TEXT_LIMIT] + "…"
+    slim: dict[str, Any] = {}
+    for key, value in data.items():
+        if key in _MODEL_DROP_KEYS:
+            continue
+        if isinstance(value, list):
+            value = value[:5]
+        if isinstance(value, dict):
+            value = {k: v for k, v in value.items() if k not in _MODEL_DROP_KEYS}
+        slim[key] = value
+    out = json.dumps(slim, ensure_ascii=False)
+    if len(out) > MODEL_TOOL_TEXT_LIMIT:
+        out = json.dumps(
+            {k: data.get(k) for k in ("status", "code", "message", "join_url", "download_url") if data.get(k) is not None},
+            ensure_ascii=False,
+        )
+    return out[: MODEL_TOOL_TEXT_LIMIT * 2]
+
+
 async def qwen_chat(
     session: ClientSession,
     user_message: str,
@@ -334,6 +425,10 @@ async def qwen_chat(
             }
             response = await client.post(f"{ollama_url}/api/chat", json=payload)
             if response.status_code != 200:
+                if trace:
+                    # Tools already ran: answer from their own messages instead of failing the turn.
+                    answer = ""
+                    break
                 raise RuntimeError(f"Ollama HTTP {response.status_code}: {response.text[:800]}")
             data = response.json()
             message = data.get("message") or {}
@@ -351,7 +446,7 @@ async def qwen_chat(
                 except Exception as exc:  # noqa: BLE001
                     text = json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False)
                 trace.append({"name": name, "arguments": args, "result": text})
-                messages.append({"role": "tool", "content": text, "name": name})
+                messages.append({"role": "tool", "content": compact_tool_text_for_model(text), "name": name})
         else:
             answer = answer or "Модель превысила лимит вызовов инструментов."
         fallback = infer_fallback_tool(user_message, trace)
@@ -380,7 +475,17 @@ async def qwen_chat(
             if not answer.strip() and extra:
                 answer = extra
         answer = (answer or "").strip() or format_tool_trace_answer(trace)
+        # Listing tools already produce an exact, complete message with links;
+        # the model's paraphrase can be cut by num_predict mid-URL.
+        if trace and all(step.get("name") in {"list_recordings", "get_latest_recording"} for step in trace):
+            exact = [
+                (_parse_tool_payload(step.get("result")).get("message") or "").strip() for step in trace
+            ]
+            exact = [m for m in exact if m]
+            if exact:
+                answer = "\n\n".join(dict.fromkeys(exact))
         answer = apply_recording_notice(answer, trace)
+        answer = prefer_precheck_messages(answer, trace)
     return {
         "answer": answer,
         "tool_trace": trace,
