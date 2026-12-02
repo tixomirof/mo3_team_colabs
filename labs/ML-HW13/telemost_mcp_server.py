@@ -518,16 +518,35 @@ class BrowserWorker:
                 continue
         return urls
 
+    def _call_stage_is_open_or_collapsed(self) -> bool:
+        """True if a live call exists — do not press Escape or generic close."""
+        try:
+            if self._has_compact_call_bar():
+                return True
+        except Exception:
+            pass
+        page = self.page
+        if page is None or page.is_closed():
+            return False
+        try:
+            return self._page_has_visible_name(page, r"На встрече", allow_text=True)
+        except Exception:
+            return False
+
     def _dismiss_popovers(self) -> None:
         page = self.page
         if page is None or page.is_closed():
             return
-        try:
-            page.keyboard.press("Escape")
-        except Exception:
-            pass
-        self._dismiss_blocking_dialogs()
+        # Escape / generic «Закрыть» would collapse the in-call stage or
+        # close the «На встрече» tab (it has its own ×).
+        if not self._call_stage_is_open_or_collapsed():
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+            self._dismiss_blocking_dialogs()
         self._dismiss_invite_link_popup()
+        self._dismiss_status_menu()
         # Onboarding tooltip «А что ещё?» / column-width hint must not steal «Ещё» clicks.
         self.click_label([r"^А что ещё\?$", r"^Понятно$", r"^Хорошо$", r"^Закрыть$", r"^OK$"], timeout_ms=400)
         for sel in (
@@ -542,7 +561,43 @@ class BrowserWorker:
             except Exception:
                 continue
 
+    def _dismiss_status_menu(self) -> bool:
+        """Close the presence/status dropdown («Не беспокоить», «В сети», …)."""
+        page = self.page
+        if page is None or page.is_closed():
+            return False
+        visible = False
+        try:
+            loc = page.get_by_text(re.compile(r"^Создать статус$", re.I)).first
+            visible = loc.count() > 0 and loc.is_visible()
+        except Exception:
+            visible = False
+        if not visible:
+            return False
+        self._nav_log("dismiss status/presence menu")
+        try:
+            page.keyboard.press("Escape")
+            time.sleep(0.25)
+        except Exception:
+            pass
+        if not visible:
+            return True
+        try:
+            loc = page.get_by_text(re.compile(r"^Создать статус$", re.I)).first
+            if loc.count() == 0 or not loc.is_visible():
+                return True
+        except Exception:
+            return True
+        # Click the already-open status chip to toggle the menu shut, or press Escape again.
+        try:
+            page.keyboard.press("Escape")
+            time.sleep(0.2)
+        except Exception:
+            pass
+        return True
+
     def _invite_link_popup_visible(self) -> bool:
+
         page = self.page
         if page is None or page.is_closed():
             return False
@@ -748,16 +803,22 @@ class BrowserWorker:
         return False
 
     def _has_compact_call_bar(self) -> bool:
+        """True if any open tab still shows the collapsed sidebar call bar."""
+        for page in self._open_pages():
+            if self._page_has_compact_call_bar(page):
+                return True
         page = self.page
         if page is None or page.is_closed():
-            return any(self._page_has_compact_call_bar(p) for p in self._open_pages())
+            return False
         return self._page_has_compact_call_bar(page)
 
     def _in_call_ui(self) -> bool:
         """True when the full in-call stage is open (toolbar with record / leave / hand).
 
         The compact sidebar bar on the messenger home is not enough.
-        Share-button captions are visibility probes only — never clicked.
+        Share-button captions and preloaded «Поднять руку» on /chats are
+        visibility probes only — never enough to skip expanding the bar,
+        and share controls are never clicked.
         """
         full_stage_only = [
             r"Демонстрация экрана",
@@ -771,28 +832,59 @@ class BrowserWorker:
             r"Поднять руку",
             r"Выйти из встречи",
             r"Покинуть встречу",
+            r"Участники",
+            r"^Демонстрация$",
+            r"^Чат$",
         ]
-        matches: list[tuple[str, str]] = []
+        # On messenger home (/chats) a11y strings for share and «Поднять руку»
+        # stay in the tree even while the call is collapsed to the mini-bar.
+        # The full stage often stays next to that mini-bar; toolbar captions
+        # «Участники» / «Демонстрация» / «Чат» prove it is open (never clicked).
+        strong = (
+            r"Записать на компьютер",
+            r"Остановить запись на компьютер",
+            r"Остановить запись",
+            r"Record to computer",
+            r"Выйти из встречи",
+            r"Покинуть встречу",
+            r"Участники",
+            r"^Демонстрация$",
+            r"^Чат$",
+        )
         for page in self._open_pages():
+            compact = self._page_has_compact_call_bar(page)
             for pat in full_stage_only:
-                if self._page_has_visible_name(page, pat, allow_text=False):
+                if not self._page_has_visible_name(page, pat, allow_text=False):
+                    continue
+                url = ""
+                try:
+                    url = page.url or ""
+                except Exception:
                     url = ""
-                    try:
-                        url = page.url or ""
-                    except Exception:
-                        url = ""
-                    # Messenger home (/chats) often preloads share-button a11y
-                    # strings. Recording only lives on the /j/ meeting stage.
-                    if "/j/" not in url and not JOIN_RE.search(url or ""):
+                # The compact hangup is often labelled «Выйти из встречи».
+                # The mini-bar can stay in the sidebar after the stage expands;
+                # accept only labels that live on the full toolbar, not hangup.
+                stage_toolbar = (
+                    r"Записать на компьютер",
+                    r"Остановить запись на компьютер",
+                    r"Остановить запись",
+                    r"Record to computer",
+                    r"Участники",
+                    r"^Демонстрация$",
+                    r"^Чат$",
+                )
+                if compact and pat not in stage_toolbar:
+                    continue
+                if "/j/" not in url and not JOIN_RE.search(url or ""):
+                    if pat not in strong:
                         continue
-                    matches.append((pat, url))
-                    self.page = page
-                    try:
-                        page.bring_to_front()
-                    except Exception:
-                        pass
-                    self._nav_log(f"in_call_ui via {pat} url={url}")
-                    return True
+                self.page = page
+                try:
+                    page.bring_to_front()
+                except Exception:
+                    pass
+                self._nav_log(f"in_call_ui via {pat} url={url}")
+                return True
         return False
 
     def _media_is_off(self, off_labels: list[str], on_labels: list[str]) -> str:
@@ -1054,49 +1146,166 @@ class BrowserWorker:
         self._nav_log("lobby join button not clicked; visible=" + ", ".join(unique[:12]))
         return False
 
-    def _open_join_url_stage(self) -> bool:
+    def _already_participating(self) -> bool:
+        """True if this Chrome profile is already in a live call (do not join again)."""
+        if self._in_call_ui():
+            return True
+        for page in self._open_pages():
+            if self._page_has_compact_call_bar(page):
+                return True
+        return False
 
-        """Open the meeting join URL in a new tab to reach the full in-call UI."""
-        join = self.join_url or self.extract_join_url()
-        if not join or self.context is None:
-            return False
+    def _close_duplicate_join_tabs(self) -> list[str]:
+        """Close extra /j/ lobby tabs so the bot cannot join the same call twice."""
+        closed: list[str] = []
+        if self.context is None:
+            return closed
+        if not self._already_participating():
+            return closed
+        keep = self.page
+        for page in list(self._open_pages()):
+            if keep is not None and page is keep:
+                continue
+            try:
+                url = page.url or ""
+            except Exception:
+                url = ""
+            if not (JOIN_RE.search(url) or "/j/" in url):
+                continue
+            # A lobby tab with «Подключиться» would add a second bot participant.
+            is_lobby = False
+            try:
+                if self._page_has_visible_name(page, r"^Подключиться$", allow_text=True) or self._page_has_visible_name(
+                    page, r"Продолжить в браузере", allow_text=True
+                ):
+                    is_lobby = True
+            except Exception:
+                is_lobby = True
+            if is_lobby or self._page_has_compact_call_bar(keep) if keep is not None else is_lobby:
+                try:
+                    page.close()
+                    closed.append(url)
+                    self._nav_log(f"closed duplicate join tab {url}")
+                except Exception as exc:  # noqa: BLE001
+                    self._nav_log(f"failed to close duplicate join tab {url}: {exc}")
+        return closed
+
+    def _participant_count_hint(self) -> str | None:
+        page = self.page
+        if page is None or page.is_closed():
+            return None
         try:
-            new_page = self.context.new_page()
-            self._nav_log(f"open full-stage tab {join}")
-            new_page.goto(join, wait_until="domcontentloaded", timeout=45000)
-            self.page = new_page
-            time.sleep(0.8)
-            self.ensure_mic_and_camera_off()
-            self.click_lobby_join()
-            time.sleep(1.2)
-            self.ensure_mic_and_camera_off()
-            self._switch_to_meeting_page()
-            return self._in_call_ui()
-        except Exception as exc:  # noqa: BLE001
-            self._nav_log(f"open full-stage tab failed: {exc}")
-            return False
+            body = page.inner_text("body", timeout=1500) or ""
+        except Exception:
+            body = ""
+        m = re.search(r"(\d+)\s+участник\w*", body, re.I)
+        return m.group(0) if m else None
 
-    def _expand_compact_call(self) -> bool:
-        """Expand the compact 'Групповой звонок' bar into the full meeting UI."""
-        self._dismiss_join_code_dialog()
+    def _open_join_url_stage(self) -> bool:
+        """Deprecated: never open a second /j/ tab — that double-joins the same bot.
+
+        Expand the call UI in the existing tab instead.
+        """
+        if self._already_participating():
+            self._nav_log("already in the created call; will not open a second /j/ tab")
+            self._close_duplicate_join_tabs()
+            if self._has_compact_call_bar():
+                self._expand_compact_call()
+            return self._in_call_ui()
+        # First join only when we are not already a participant (e.g. OAuth link
+        # opened in this same tab). Never create a new page.
+        return False
+
+    def _click_return_to_call_tab(self) -> bool:
+        """Click the messenger header tab «На встрече», never its close ×."""
         page = self.page
         if page is None or page.is_closed():
             return False
-        clicked = self._click_compact_call_widget()
-        if not clicked:
-            return False
-        time.sleep(1.2)
-        # A full-stage call may open in a new window/tab or an iframe on this page.
-        for page in self._open_pages():
+        factories = (
+            lambda: page.get_by_role("button", name=re.compile(r"^На встрече$", re.I)),
+            lambda: page.get_by_role("tab", name=re.compile(r"^На встрече$", re.I)),
+            lambda: page.get_by_text(re.compile(r"^На встрече$", re.I)),
+            lambda: page.locator("[aria-label='На встрече'], [title='На встрече']"),
+        )
+        for factory in factories:
             try:
-                if page is not self.page and (JOIN_RE.search(page.url or "") or "/j/" in (page.url or "")):
-                    self.page = page
-                    page.bring_to_front()
-                    break
+                loc = factory()
+                count = min(loc.count(), 6)
             except Exception:
                 continue
-        self._switch_to_meeting_page()
-        return True
+            for i in range(count):
+                try:
+                    node = loc.nth(i)
+                    if not node.is_visible():
+                        continue
+                    caption = ""
+                    try:
+                        caption = (node.inner_text(timeout=400) or "") + " " + (node.get_attribute("aria-label") or "")
+                    except Exception:
+                        caption = ""
+                    if re.search(r"^[×✕]$|Закрыть|Close", caption.strip(), re.I) and "На встрече" not in caption:
+                        continue
+                    box = node.bounding_box()
+                    if not box:
+                        continue
+                    # Header chip sits in the top bar next to «Все».
+                    # The status dropdown also has an item «На встрече» lower down
+                    # — clicking that opens «Создать статус», not the call stage.
+                    if box.get("y", 999) > 90:
+                        continue
+                    if box.get("width", 0) > 40:
+                        # The tab has a close × on the right — click the title.
+                        node.click(
+                            timeout=1500,
+                            position={"x": min(36, max(12, box["width"] * 0.3)), "y": max(6, box["height"] / 2)},
+                        )
+                    else:
+                        node.click(timeout=1500)
+                    self._nav_log("clicked На встрече header tab")
+                    return True
+                except Exception:
+                    continue
+        return False
+
+    def _expand_compact_call(self) -> bool:
+        """Expand the compact 'Групповой звонок' bar into the full meeting UI.
+
+        Click once only — the mini-bar toggles the stage open/closed.
+        Never open a second /j/ tab.
+        """
+        self._dismiss_join_code_dialog()
+        for page in self._open_pages():
+            if self._page_has_compact_call_bar(page):
+                self.page = page
+                try:
+                    page.bring_to_front()
+                except Exception:
+                    pass
+                break
+        page = self.page
+        if page is None or page.is_closed():
+            return False
+        if self._in_call_ui():
+            self._nav_log("compact call already expanded")
+            return True
+        # Close a leftover status dropdown first — it covers the mini-bar
+        # and also contains a «На встрече» item we must not click.
+        self._dismiss_status_menu()
+        # Header tab «На встрече» opens the meeting in the main pane.
+        self._click_return_to_call_tab()
+        time.sleep(1.0)
+        self._dismiss_status_menu()
+        if self._in_call_ui():
+            self._nav_log("expanded via На встрече tab")
+            return True
+        if not self._click_compact_call_widget():
+            self._nav_log("could not click compact call widget to expand")
+        else:
+            time.sleep(1.8)
+        self._dismiss_status_menu()
+        ok = self._in_call_ui()
+        self._nav_log("expanded compact call" if ok else "expanded compact call but full stage not confirmed")
+        return ok
 
     def _meeting_locator_roots(self):
         """Iframes/pages of the live meeting tab only — not the messenger home."""
@@ -1182,38 +1391,35 @@ class BrowserWorker:
                 payload["visible_controls"] = self._visible_button_texts()
             return payload
 
-        if self._has_compact_call_bar():
-            # Already in the call (mini bar). Mute first, then expand. Do not navigate away.
+        expanded = False
+        if self._has_compact_call_bar() or self._already_participating():
+            # Already in the call (mini bar or stage). Mute, expand in THIS tab.
+            # Never open a second /j/ tab — that joins the same bot twice.
             media = self.ensure_mic_and_camera_off()
-            self._expand_compact_call()
+            self._close_duplicate_join_tabs()
+            expanded = self._expand_compact_call()
             if self._in_call_ui():
                 return _finish(True, "expanded_compact")
 
-        for page in self._open_pages():
-            self.page = page
-            self._dismiss_popovers()
-            self.ensure_mic_and_camera_off()
-            if self._expand_compact_call() or self.click_label(RETURN_TO_CALL_LABELS, timeout_ms=700):
-                self._nav_log("clicked compact/«На встрече»")
-                time.sleep(0.7)
-                self._switch_to_meeting_page()
+        if not self._already_participating():
+            for page in self._open_pages():
+                self.page = page
+                self._dismiss_popovers()
                 self.ensure_mic_and_camera_off()
-                if self._in_call_ui():
-                    return _finish(True, "на_встрече")
+                if self._expand_compact_call():
+                    self._nav_log("clicked compact call bar")
+                    time.sleep(0.7)
+                    self.ensure_mic_and_camera_off()
+                    if self._in_call_ui():
+                        return _finish(True, "expanded_compact")
 
-        # If the mini bar is visible but the full stage did not open, use the join URL
-        # in a new tab (do not navigate the messenger tab away — that can drop the call).
-        if not self._in_call_ui() and (self.join_url or self.extract_join_url()):
-            if self._open_join_url_stage() and self._in_call_ui():
-                return _finish(True, "join_url_tab")
-
-        self._switch_to_meeting_page()
-        self._dismiss_popovers()
+        if not self._already_participating():
+            self._dismiss_popovers()
         self._dismiss_join_code_dialog()
         self.ensure_mic_and_camera_off()
+        # First-time join only: a /j/ lobby and we are not already in the call.
         url = (self.page.url or "") if self.page else ""
-        # Never open the home «Подключиться к звонку» dialog while already in a call.
-        if ("/j/" in url) and not self._has_compact_call_bar():
+        if ("/j/" in url) and not self._already_participating() and not self._has_compact_call_bar():
             self.ensure_mic_and_camera_off()
             self.click_lobby_join()
             time.sleep(1.0)
@@ -1221,21 +1427,34 @@ class BrowserWorker:
 
         deadline = time.time() + timeout_sec
         while time.time() < deadline:
-            self._switch_to_meeting_page()
             self.ensure_mic_and_camera_off()
             if self._in_call_ui():
+                self._close_duplicate_join_tabs()
                 return _finish(True, "wait")
-            if self._has_compact_call_bar():
-                self._expand_compact_call()
-            else:
-                self.click_label(RETURN_TO_CALL_LABELS, timeout_ms=400)
+            if (self._has_compact_call_bar() or self._already_participating()) and not expanded:
+                self._close_duplicate_join_tabs()
+                expanded = self._expand_compact_call()
             url = (self.page.url or "") if self.page else ""
-            if "/j/" in url and not self._has_compact_call_bar() and not self._join_dialog_visible():
+            if (
+                "/j/" in url
+                and not self._already_participating()
+                and not self._has_compact_call_bar()
+                and not self._join_dialog_visible()
+            ):
                 self.ensure_mic_and_camera_off()
                 self.click_lobby_join()
             else:
                 self._dismiss_join_code_dialog()
             time.sleep(0.4)
+        # Stay in this single session (never open a second /j/ tab), but do not
+        # pretend the full toolbar is open if expand failed — recording needs it.
+        if self._already_participating():
+            self._close_duplicate_join_tabs()
+            if self._in_call_ui():
+                self._nav_log("enter_active_call staying in the single existing call session")
+                return _finish(True, "already_participating")
+            self._nav_log("enter_active_call in the call but full stage did not open")
+            return _finish(False, "compact_only")
         return _finish(False, "timeout")
 
     def extract_join_url(self) -> str | None:
@@ -1552,6 +1771,7 @@ class BrowserWorker:
         media = entered.get("media") or self.ensure_mic_and_camera_off()
         if not isinstance(media, dict):
             media = {"microphone": "unknown", "camera": "unknown"}
+        self._close_duplicate_join_tabs()
         result: dict[str, Any] = {
             "join_url": join,
             "status": "ok",
@@ -1562,6 +1782,9 @@ class BrowserWorker:
             "microphone": media.get("microphone"),
             "camera": media.get("camera"),
             "recording_started": False,
+            "pages": self._page_urls(),
+            "join_tabs": [u for u in self._page_urls() if "/j/" in (u or "")],
+            "participants": self._participant_count_hint(),
             **(extra or {}),
         }
         if auto_record:
@@ -1641,10 +1864,12 @@ class BrowserWorker:
             }
         self._settle_on_telemost(timeout_sec=6.0)
         self._dismiss_invite_link_popup()
+        self._dismiss_status_menu()
         if self._has_compact_call_bar():
             self._hangup_compact_call()
             time.sleep(0.5)
             self._dismiss_invite_link_popup()
+            self._dismiss_status_menu()
         if not self._is_telemost_url(self.page.url if self.page else ""):
             shot = self.screenshot("create_not_on_telemost")
             return {
@@ -1667,8 +1892,10 @@ class BrowserWorker:
             )
         except Exception:
             self.page.wait_for_timeout(800)
+        self._dismiss_status_menu()
         clicked = self.click_label(CREATE_LABELS, timeout_ms=5000)
         if not clicked:
+            self._dismiss_status_menu()
             extra = self.click_label([r"Новый звонок", r"Начать звонок", r"New call"], timeout_ms=2500)
             clicked = extra
         if not clicked:
@@ -1716,9 +1943,10 @@ class BrowserWorker:
             if join:
                 break
             self._dismiss_invite_link_popup()
-            url = (self.page.url or "") if self.page else ""
-            if "/j/" in url:
-                self.click_lobby_join()
+            # «Новый звонок» already put us in the meeting. Never open /j/ and
+            # click «Подключиться» — that would add a second bot participant.
+            if self._has_compact_call_bar():
+                self._expand_compact_call()
             time.sleep(0.4)
         if not join:
             # Only copy a *meeting* link, never the home «Ссылка-приглашение в Телемост» card.
@@ -1777,7 +2005,8 @@ class BrowserWorker:
                 "camera": (media or {}).get("camera"),
             }
         media = self.ensure_mic_and_camera_off()
-        self._dismiss_popovers()
+        self._dismiss_invite_link_popup()
+        self._dismiss_status_menu()
         if self._has_visible_name(r"Остановить запись на компьютер") or self._has_visible_name(r"Остановить запись"):
             self.recording = True
             with self._download_lock:
