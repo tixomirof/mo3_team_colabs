@@ -320,7 +320,7 @@ def _vacancy_brief(vacancy: dict) -> str:
         return "вакансия не указана"
     nice = "; ".join(vacancy.get("nice_to_have") or [])
     return (
-        f"{vacancy.get('title', '')} ({vacancy.get('company', '')}). "
+        f"{vacancy.get('title', '')}" + (f" ({vacancy['company']})" if vacancy.get('company') else "") + ". "
         f"Обязанности: {vacancy.get('responsibilities') or '—'}. "
         f"Требования: {'; '.join(vacancy.get('requirements') or [])}."
         + (f" Будет плюсом: {nice}." if nice else "")

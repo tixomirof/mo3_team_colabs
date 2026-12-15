@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from aihr_graph import DEFAULT_VACANCY
 
-_COMPANY = "ООО «Хартьян»"
+_COMPANY = ""  # название работодателя не указывается
 _CITY = "Екатеринбург"
 
 VACANCIES: list[dict] = [

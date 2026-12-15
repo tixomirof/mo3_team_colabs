@@ -59,7 +59,7 @@ except Exception:
 
 DEFAULT_VACANCY = {
     "title": "Специалист по учёту и документообороту (1С)",
-    "company": "ООО «Хартьян»",
+    "company": "",
     "team": "операционный контур платформы HireOS",
     "city": "Екатеринбург",
     "requirements": [
@@ -166,7 +166,7 @@ def _clip_keep_lines(text: str, n: int) -> str:
 def compact_vacancy(vacancy: dict) -> str:
     reqs = "; ".join(str(r) for r in (vacancy.get("requirements") or [])[:6])
     return _clip(
-        f"{vacancy.get('title')} в {vacancy.get('company')} ({vacancy.get('team') or '—'}). "
+        f"{vacancy.get('title')}" + (f" в {vacancy['company']}" if vacancy.get('company') else "") + f" ({vacancy.get('team') or '—'}). "
         f"Обязанности: {vacancy.get('responsibilities') or '—'}. Требования: {reqs}.",
         VACANCY_PROMPT_CHARS,
     )
@@ -428,7 +428,7 @@ def intake(state: InterviewState) -> dict:
     name = state.get("candidate_name") or "кандидат"
     greet = (
         f"Здравствуйте, {name}! Я AI-HR платформы HireOS, провожу первичное интервью на вакансию "
-        f"«{vacancy.get('title')}» в {vacancy.get('company')}. "
+        f"«{vacancy.get('title')}»" + (f" в {vacancy['company']}" if vacancy.get('company') else "") + ". "
         "Внимание: интервью записывается (текст ответов сохраняется для HR-специалиста). "
         f"Перед началом нужно ваше согласие на обработку персональных данных и запись ({CONSENT_VERSION}). "
         "Вы согласны?"
@@ -579,7 +579,7 @@ def prepare_interview(state: InterviewState) -> dict:
         + cid_hint
     )
     user = (
-        f"Вакансия: {vacancy['title']} в {vacancy['company']}.\n"
+        f"Вакансия: {vacancy['title']}" + (f" в {vacancy['company']}" if vacancy.get('company') else "") + ".\n"
         f"План интервью (пробелы вперёд):\n{plan_text}\n\n"
         f"Резюме:\n{_clip_keep_lines(resume, 2600)}"
     )

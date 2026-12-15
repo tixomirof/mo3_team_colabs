@@ -479,7 +479,7 @@
       const v = st.vacancy;
       $("custom-vac").hidden = !(v && v.id === "custom");
       if (!v || v.id === "custom") { $("vac-desc").textContent = "Опишите свою вакансию — вопросы будут сгенерированы под неё."; return; }
-      $("vac-desc").textContent = `${v.company} · ${v.city}. Требования: ${(v.requirements || []).join("; ")}.`;
+      $("vac-desc").textContent = `${[v.company, v.city].filter(Boolean).join(" · ")}. Требования: ${(v.requirements || []).join("; ")}.`;
     }
     $("vac").onchange = () => {
       const id = $("vac").value;

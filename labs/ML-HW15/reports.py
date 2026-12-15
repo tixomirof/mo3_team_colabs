@@ -14,7 +14,7 @@ def report_markdown(state: dict) -> str:
         f"# Отчёты AI-HR · сессия {state.get('session_id') or '—'}",
         "",
         f"- Кандидат: {state.get('candidate_name') or '—'}",
-        f"- Вакансия: {vacancy.get('title') or '—'} · {vacancy.get('company') or ''}",
+        f"- Вакансия: {vacancy.get('title') or '—'}" + (f" · {vacancy['company']}" if vacancy.get('company') else ""),
         f"- Статус сессии: {state.get('status')}",
         f"- Сформировано: {datetime.now().isoformat(timespec='seconds')}",
         "",

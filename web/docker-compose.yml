@@ -36,11 +36,50 @@
       HW15_RESUMES_CSV: /repo/data/ML-HW11/resumes.csv
       # Валидатор вопросов ML-HW14 → ML-HW15: правила + LLM-критик/редактор (0 — только правила)
       HW15_VALIDATOR_LLM: ${HW15_VALIDATOR_LLM:-1}
+      # Main AI-HR app (/app): data and models on drive W:, never on C:
+      AIHR_DATA_DIR: /data
+      AIHR_MODELS_DIR: /models
+      AIHR_REPORT_DIR: /data/reports
+      AIHR_SOFFICE: soffice
+      AIHR_ASR_MODEL: ${AIHR_ASR_MODEL:-v3_e2e_ctc}
+      # Пароль сотрудников AI-HR: хранится только SHA-256 (сам пароль указан в README_AIHR.md)
+      # Бот Яндекс Телемоста (сервис aihr_telemost ниже) и публичный адрес для резервной комнаты
+      AIHR_TELEMOST_URL: http://aihr_telemost:8790
+      AIHR_PUBLIC_BASE: ${AIHR_PUBLIC_BASE:-https://aihr.159-194-246-47.sslip.io}
+      AIHR_STAFF_PASSWORD_SHA256: ${AIHR_STAFF_PASSWORD_SHA256:-9f107f7271c1591afdafeb396fc30f7852cff158e571a5e9067a26ad678a2ac9}
+      AIHR_TTS_SPEAKER: ${AIHR_TTS_SPEAKER:-xenia}
+      AIHR_TORCH_THREADS: "4"
+      # Почта (Gmail, SSL 465). Пароль приложения — только из окружения хоста: задайте AIHR_SMTP_PASSWORD перед
+      # docker compose up; без него письма смоделированы. Значение пароля в файлах не хранится.
+      AIHR_SMTP_HOST: ${AIHR_SMTP_HOST:-smtp.gmail.com}
+      AIHR_SMTP_PORT: ${AIHR_SMTP_PORT:-465}
+      AIHR_SMTP_USER: ${AIHR_SMTP_USER:-aihrdemo594@gmail.com}
+      AIHR_SMTP_FROM: ${AIHR_SMTP_FROM:-aihrdemo594@gmail.com}
+      AIHR_SMTP_PASSWORD: ${AIHR_SMTP_PASSWORD:-}
+      HF_HOME: /models/hf
+      TORCH_HOME: /models/torch
     volumes:
       - ..:/repo:ro
       - ${USERPROFILE}/.cache/mo3_ml_hw10_rag:/root/.cache/mo3_ml_hw10_rag
       - ${USERPROFILE}/.cache/mo3-hw11:/root/.cache/mo3-hw11
+      - ${AIHR_DATA_HOST:-W:/aihr_data}:/data
+      - ${AIHR_MODELS_HOST:-W:/aihr_models}:/models
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
 
+  # Изолированный бот Яндекс Телемоста: headless Chromium, окна на рабочем столе не появляются.
+  # Сессия Яндекса — storage_state.json (только чтение); порт наружу не публикуется, доступ только из chat_web.
+  aihr_telemost:
+    build: ./telemost_bot
+    container_name: aihr_telemost
+    environment:
+      AIHR_APP_BASE: http://web:8000
+      TELEMOST_STORAGE_STATE: /state/storage_state.json
+      TELEMOST_SHOTS: /work/shots
+      TELEMOST_MAX_MINUTES: "90"
+    volumes:
+      - ${AIHR_TELEMOST_STATE:-W:/aihr_data/telemost/storage_state.json}:/state/storage_state.json:ro
+      - ${AIHR_TELEMOST_WORK:-W:/aihr_data/telemost/work}:/work
+    shm_size: "1gb"
+    restart: unless-stopped

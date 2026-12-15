@@ -1,4 +1,4 @@
-﻿fastapi>=0.115,<1
+fastapi>=0.115,<1
 uvicorn>=0.30,<1
 httpx>=0.27,<1
 python-dotenv==1.0.0
@@ -10,6 +10,15 @@ filelock
 networkx
 lightrag-hku==1.5.7
 langgraph
+langgraph-checkpoint-sqlite
 json-repair
 requests
 mcp>=2.0,<3
+python-multipart
+python-docx
+pypdf
+num2words
+soundfile
+omegaconf
+hydra-core
+sentencepiece

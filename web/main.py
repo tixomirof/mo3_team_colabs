@@ -6,7 +6,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from hw11_backend import DEFAULT_MODE, MODES, create_engine
@@ -107,6 +107,11 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        try:   # AI-HR: выполняющиеся шаги помечаются «прерван» и продолжаются после запуска; планировщик не теряет задания
+            import aihr_app as _aihr_app
+            _aihr_app.engine.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
         if _hw11 is not None:
             await _hw11.close()
             _hw11 = None
@@ -116,6 +121,10 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 app.include_router(aihr_router)
 app.include_router(hw13_router)
+
+# Основное веб-приложение AI-HR по ТЗ (роли, голосовое собеседование) — только через графы LangGraph из Lab10 (HW15)
+from aihr_app import router as aihr_app_router, agent_available  # noqa: E402
+app.include_router(aihr_app_router)
 
 
 class ChatRequest(BaseModel):
@@ -274,6 +283,11 @@ async def chat(request: ChatRequest):
 
 @app.get("/health")
 async def health():
+    # ТЗ 4.1: 200 {"status":"ok"}, когда процесс, ASR, LLM, TTS, RAG-индекс и хранилище готовы; иначе 503 {"status":"unavailable"}
+    import anyio
+    ok, _detail = await anyio.to_thread.run_sync(agent_available)
+    if not ok:
+        return JSONResponse({"status": "unavailable"}, status_code=503)
     info = {
         "status": "ok",
         "provider": _provider_label(),
