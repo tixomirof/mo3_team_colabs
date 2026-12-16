@@ -72,6 +72,21 @@
   let capCtx = null, mix = null, proc = null;
   const RATE = 16000, FRAME = 1024;
   let pre = [], cur = null, speechMs = 0, silenceMs = 0, startedAt = 0;
+  // непрерывный PCM кандидата для итоговой записи (не зависит от VAD / listen / playing)
+  let dumpChunks = [], dumpSamples = 0, dumpStarted = 0;
+  const DUMP_MAX_S = 90 * 60;
+  function pushDump(f) {
+    if (A.remoteTracks <= 0) return;
+    if (!dumpStarted) dumpStarted = Date.now() / 1000;
+    if (dumpSamples / RATE >= DUMP_MAX_S) return;
+    const i16 = new Int16Array(f.length);
+    for (let i = 0; i < f.length; i++) {
+      const x = Math.max(-1, Math.min(1, f[i]));
+      i16[i] = x < 0 ? x * 0x8000 : x * 0x7fff;
+    }
+    dumpChunks.push(i16);
+    dumpSamples += i16.length;
+  }
   function ensureCap() {
     if (capCtx) return;
     capCtx = new AudioContext({sampleRate: RATE});
@@ -85,6 +100,7 @@
   function onFrame(f) {
     let s = 0; for (let i = 0; i < f.length; i++) s += f[i] * f[i];
     const rms = Math.sqrt(s / f.length); A.lastRms = rms;
+    pushDump(f);   // всегда копим remote для recording (даже пока говорит AI-HR)
     if (!A.listen || A.playing) { cur = null; pre = []; speechMs = 0; silenceMs = 0; return; }
     const loud = rms > A.vad.thr;
     if (!cur) {
@@ -190,5 +206,24 @@
     } catch (e) { say('sendChat fail ' + e); return false; }
   };
   A.state = () => ({active: A.active, listen: A.listen, playing: A.playing, remoteTracks: A.remoteTracks, utterances: A.utterances,
-    hasPeer: A.hasPeer(), rms: Math.round(A.lastRms * 10000) / 10000, capState: capCtx && capCtx.state, outState: outCtx && outCtx.state, log: A.log.slice(-8)});
+    hasPeer: A.hasPeer(), rms: Math.round(A.lastRms * 10000) / 10000, dumpSec: Math.round(dumpSamples / RATE * 10) / 10,
+    dumpStarted: dumpStarted || 0,
+    capState: capCtx && capCtx.state, outState: outCtx && outCtx.state, log: A.log.slice(-8)});
+  // забрать накопленный remote PCM (сырой int16 LE) для записи интервью; буфер очищается
+  A.takeRemoteDump = () => {
+    if (!dumpChunks.length) return null;
+    const n = dumpSamples;
+    const t0 = dumpStarted || 0;
+    const buf = new ArrayBuffer(n * 2);
+    const view = new DataView(buf);
+    let o = 0;
+    for (const c of dumpChunks) {
+      for (let i = 0; i < c.length; i++, o += 2) view.setInt16(o, c[i], true);
+    }
+    dumpChunks = []; dumpSamples = 0; dumpStarted = 0;
+    let bin = '';
+    const u8 = new Uint8Array(buf);
+    for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+    return {b64: btoa(bin), samples: n, rate: RATE, started_at: t0};
+  };
 })();

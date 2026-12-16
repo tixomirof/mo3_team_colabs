@@ -320,8 +320,27 @@ class BotSession:
             await self.frame_eval("v=>{window.__aihr.listen=v}", on)
             self.listen = on
 
+    async def flush_remote_dump(self, http: "httpx.AsyncClient", api: str) -> None:
+        """Слить накопленный remote PCM кандидата в приложение (для interview recording)."""
+        try:
+            dump = await self.frame_eval("()=>window.__aihr && window.__aihr.takeRemoteDump && window.__aihr.takeRemoteDump()")
+        except Exception:
+            return
+        if not dump or not dump.get("b64") or not dump.get("samples"):
+            return
+        try:
+            pcm = base64.b64decode(dump["b64"])
+            files = {"file": ("remote.pcm", pcm, "application/octet-stream")}
+            data = {"started_at": str(dump.get("started_at") or 0), "rate": str(dump.get("rate") or 16000), "append": "1"}
+            r = await http.post(f"{api}/remote_dump", files=files, data=data)
+            if r.status_code == 200:
+                log.info("%s: remote_dump +%s samples", self.token, dump.get("samples"))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("%s: remote_dump failed: %s", self.token, exc)
+
     async def run(self):
         api = f"{APP}/api/app/c/{self.token}"
+        last_dump = 0.0
         async with httpx.AsyncClient(timeout=120) as http:
             while not self.stop_flag:
                 try:
@@ -443,11 +462,27 @@ class BotSession:
                 if time.time() - self.created > MAX_MIN * 60:
                     self.status = "превышено время ожидания"
                     break
+                # периодически сливаем remote PCM кандидата на сервер (запись интервью)
+                if time.time() - last_dump >= 20:
+                    await self.flush_remote_dump(http, api)
+                    last_dump = time.time()
                 await asyncio.sleep(0.4)
+            # финальный слив remote перед выходом
+            try:
+                await self.flush_remote_dump(http, api)
+            except Exception:
+                pass
         await self.close()
 
     async def close(self):
         self.stop_flag = True
+        # ещё раз попытаться слить dump, если страница ещё жива
+        try:
+            api = f"{APP}/api/app/c/{self.token}"
+            async with httpx.AsyncClient(timeout=60) as http:
+                await self.flush_remote_dump(http, api)
+        except Exception:
+            pass
         try:
             fr = call_frame(self.page) if self.page else None
             if fr:

@@ -1337,6 +1337,45 @@ async def cand_camera(token: str, file: UploadFile = File(...)):
     return {"ok": True}
 
 
+@router.post("/api/app/c/{token}/remote_dump")
+async def cand_remote_dump(token: str, file: UploadFile = File(...),
+                           started_at: float = Form(0.0), rate: int = Form(16000), append: int = Form(1)):
+    """Непрерывный PCM remote (кандидат) из Телемост-бота → telemost_remote.wav для микса записи."""
+    s = by_token(token)
+    d = DATA / "sessions" / s["id"] / "recording"
+    d.mkdir(parents=True, exist_ok=True)
+    raw = await file.read()
+    if not raw:
+        return {"ok": True, "bytes": 0}
+    pcm_path = d / "telemost_remote.pcm"
+    meta_path = d / "telemost_remote.meta.json"
+    mode = "ab" if append and pcm_path.exists() else "wb"
+    with open(pcm_path, mode) as f:
+        f.write(raw)
+    meta = {}
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            meta = {}
+    if not meta.get("started_at") and started_at:
+        meta["started_at"] = float(started_at)
+    meta["rate"] = int(rate or 16000)
+    meta["bytes"] = pcm_path.stat().st_size
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    # собираем WAV с заголовком (перезаписываем целиком — дешево относительно PCM)
+    sr = int(meta["rate"])
+    pcm = pcm_path.read_bytes()
+    import wave as _wave
+    wav_path = d / "telemost_remote.wav"
+    with _wave.open(str(wav_path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(pcm)
+    return {"ok": True, "bytes": len(pcm), "wav": str(wav_path)}
+
+
 @router.post("/api/app/c/{token}/tts-preview")
 def cand_notice_tts(token: str):
     """AI notice read aloud before recording (ТЗ 4.3.1)."""

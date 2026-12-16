@@ -177,13 +177,72 @@ def recording_ready(data_dir: Path, sid: str) -> bool:
     return False
 
 
+def _load_clip(src: Path) -> np.ndarray:
+    """WAV/webm → mono float32 @ SR. Предпочитаем готовый .16k.wav."""
+    src = Path(src)
+    side16 = Path(str(src) + ".16k.wav")
+    mix16 = Path(str(src) + ".mix16k.wav")
+    wav = None
+    if src.suffix.lower() == ".wav" and ".16k" in src.name and src.exists():
+        wav = src
+    elif side16.exists():
+        wav = side16
+    elif mix16.exists():
+        wav = mix16
+    elif src.suffix.lower() == ".wav" and src.exists():
+        wav = src
+    else:
+        voice.ffmpeg_to_wav(src, mix16, SR)
+        wav = mix16
+    a, sr = voice.read_wav(wav)
+    if sr != SR and a.size and sr > 0:
+        n = int(round(a.size * SR / sr))
+        if n > 1:
+            x = np.linspace(0.0, 1.0, a.size, dtype=np.float32)
+            xi = np.linspace(0.0, 1.0, n, dtype=np.float32)
+            a = np.interp(xi, x, a).astype(np.float32)
+    return a.astype(np.float32, copy=False)
+
+
+def _loudness_gain(a: np.ndarray, target_rms: float, max_gain: float) -> float:
+    if a.size < 16:
+        return 1.0
+    rms = float(np.sqrt(np.mean(a * a)) or 0.0)
+    if rms < 1e-5:
+        return 1.0
+    return float(min(max_gain, target_rms / rms))
+
+
+def _compress_timeline_gaps(rows: list[dict], max_gap: float = 10.0, keep: float = 1.5) -> list[dict]:
+    """Сжать длинные паузы в записи (транскрипт не трогаем) — иначе часы тишины."""
+    if not rows:
+        return rows
+    out = [dict(rows[0])]
+    shift = 0.0
+    for prev, cur in zip(rows, rows[1:]):
+        r = dict(cur)
+        gap = (cur["start"] - prev["end"]) - shift
+        if gap > max_gap:
+            shift += gap - keep
+        r["start"] = round(cur["start"] - shift, 2)
+        r["end"] = round(cur["end"] - shift, 2)
+        out.append(r)
+    return out
+
+
 def build_recording(store: Store, data_dir: Path, sid: str) -> dict:
-    """Mix AI-HR TTS and candidate utterances at their real offsets -> M4A (AAC) + MP4 (H.264 + AAC)."""
+    """Mix AI-HR TTS and candidate utterances at their real offsets -> M4A (AAC) + MP4 (H.264 + AAC).
+
+    Голос кандидата усиливается до целевой громкости: иначе тихий WebRTC-захват
+    теряется на фоне Silero TTS. AAC пишется 48 kHz stereo — 16 kHz mono плохо
+    играет в части плееров. Аудио всегда мастер-дорожка (камера не обрезает хвост).
+    """
     rows = [r for r in timeline(store, sid) if r["audio"] and Path(r["audio"]).exists()]
     d = _session_dir(data_dir, sid) / "recording"
     d.mkdir(exist_ok=True)
     if not rows:
         return {}
+    rows = _compress_timeline_gaps(rows)
     total = max(r["end"] for r in rows) + 1.0
     if total > MAX_RECORDING_SEC + 60:
         raise ValueError(f"recording span {total:.0f}s exceeds cap {MAX_RECORDING_SEC}s — refuse mix")
@@ -192,33 +251,84 @@ def build_recording(store: Store, data_dir: Path, sid: str) -> dict:
     if n * 4 > 1_500_000_000:
         raise ValueError(f"recording buffer too large: {n * 4 / 1e9:.1f} GB")
     mix = np.zeros(n, dtype=np.float32)
+    # непрерывный захват remote из Телемоста (если бот успел слить) — база под клипы
+    remote = d / "telemost_remote.wav"
+    n_cand = n_ai = 0
+    have_remote = False
+    if remote.exists() and remote.stat().st_size > 1000:
+        try:
+            base = _load_clip(remote)
+            if base.size >= SR * 5:  # хотя бы ~5 с remote
+                gain = _loudness_gain(base, target_rms=0.14, max_gain=4.0)
+                base = np.clip(base * gain, -1.0, 1.0)
+                off = 0
+                meta_p = d / "telemost_remote.meta.json"
+                sess = store.session(sid) or {}
+                t0 = float(sess.get("interview_started") or 0)
+                if meta_p.exists() and t0:
+                    try:
+                        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                        started = float(meta.get("started_at") or 0)
+                        if started > 0:
+                            off = max(0, int((started - t0) * SR))
+                    except Exception:  # noqa: BLE001
+                        off = 0
+                end = min(mix.size, off + base.size)
+                if end > off:
+                    mix[off:end] += base[: end - off]
+                    n_cand += 1
+                    have_remote = True
+        except Exception:  # noqa: BLE001
+            pass
     for r in rows:
-        src = Path(r["audio"])
-        wav = src if src.suffix == ".wav" and ".16k" in src.name else Path(str(src) + ".mix16k.wav")
-        if wav != src and not wav.exists():
-            voice.ffmpeg_to_wav(src, wav, SR)
-        a, sr = voice.read_wav(wav)
+        is_cand = r.get("speaker") != "AI-HR"
+        # если уже есть сплошной remote — клипы кандидата не дублируем (только AI-HR TTS)
+        if is_cand and have_remote:
+            continue
+        a = _load_clip(Path(r["audio"]))
+        # кандидат громче TTS: иначе на записи «слышен только AI-HR»
+        gain = _loudness_gain(a, target_rms=0.16 if is_cand else 0.10, max_gain=5.0 if is_cand else 2.5)
+        a = np.clip(a * gain, -1.0, 1.0)
         i = int(r["start"] * SR)
+        if i >= mix.size or a.size == 0:
+            continue
         mix[i:i + a.size] += a[: max(0, mix.size - i)]
+        if is_cand:
+            n_cand += 1
+        else:
+            n_ai += 1
     peak = float(np.abs(mix).max() or 1.0)
     if peak > 0.99:
         mix /= peak
     wav = voice.write_wav(d / "interview_mix.wav", mix, SR)
     m4a = d / "interview.m4a"
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(wav), "-c:a", "aac", "-b:a", "96k", "-f", "ipod", str(m4a) + ".part"], check=True, timeout=600)
-    Path(str(m4a) + ".part").replace(m4a)   # atomic: the file list never shows a half-written file
+    # 48 kHz stereo AAC — совместимость с Windows/браузерами (16k mono часто «глохнет»)
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-i", str(wav),
+         "-af", "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo",
+         "-c:a", "aac", "-b:a", "128k", "-f", "ipod", str(m4a) + ".part"],
+        check=True, timeout=600,
+    )
+    Path(str(m4a) + ".part").replace(m4a)
     mp4 = d / "interview.mp4"
     cam = d / "camera.webm"
+    dur = max(1.0, float(total))
     if cam.exists() and cam.stat().st_size > 10000:
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(cam), "-i", str(m4a), "-map", "0:v:0", "-map", "1:a:0",
-               "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", "-f", "mp4", str(mp4) + ".part"]
-    else:   # no camera stream from the browser: still frame + the full interview audio
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0x14213d:s=1280x720:r=10",
-               "-i", str(m4a), "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage", "-pix_fmt", "yuv420p",
-               "-c:a", "aac", "-shortest", "-f", "mp4", str(mp4) + ".part"]
+        # видео с камеры, аудио ТОЛЬКО из микса; без -shortest — иначе короткий camera обрезает кандидата
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(cam), "-i", str(m4a),
+               "-map", "0:v:0", "-map", "1:a:0",
+               "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+               "-c:a", "copy", "-t", f"{dur:.3f}", "-f", "mp4", str(mp4) + ".part"]
+    else:
+        cmd = ["ffmpeg", "-y", "-loglevel", "error",
+               "-f", "lavfi", "-i", f"color=c=0x14213d:s=1280x720:r=10:d={dur:.3f}",
+               "-i", str(m4a),
+               "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage", "-pix_fmt", "yuv420p",
+               "-c:a", "copy", "-t", f"{dur:.3f}", "-f", "mp4", str(mp4) + ".part"]
     subprocess.run(cmd, check=True, timeout=900)
     Path(str(mp4) + ".part").replace(mp4)
-    return {"m4a": str(m4a), "mp4": str(mp4), "duration": round(total, 1), "camera": cam.exists()}
+    return {"m4a": str(m4a), "mp4": str(mp4), "duration": round(total, 1), "camera": cam.exists(),
+            "clips_cand": n_cand, "clips_ai": n_ai}
 
 
 # ---------------------------------------------------------------- reports
