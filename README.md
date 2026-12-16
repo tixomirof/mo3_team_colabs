@@ -40,3 +40,8 @@
 - Практическая работа №3: [Открыть в Google Colab](https://colab.research.google.com/github/tixomirof/mo3_team_colabs/blob/main/practices/Practice03_AI-Agents%20%D0%98%D1%81%D1%81%D0%BB%D0%B5%D0%B4%D0%BE%D0%B2%D0%B0%D0%BD%D0%B8%D0%B5.ipynb)
 - Практическая работа №4: [Открыть в Google Colab](https://colab.research.google.com/github/tixomirof/mo3_team_colabs/blob/main/practices/Practice04_ML-HW10_berlin.ipynb)
 <!-- END AUTO-GENERATED COLAB LINKS -->
+
+## Лицензия
+
+**Не для коммерческого использования** — см. [LICENSE](LICENSE).
+Учебное и исследовательское использование разрешено; коммерческое — только с письменного разрешения авторов.
