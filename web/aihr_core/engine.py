@@ -76,15 +76,19 @@ STATUS_RU = {
     "AWAITING_VALID_RESUME": "Резюме не принято",
     "AWAITING_TASK_DETAILS": "Не хватает данных задания",
     "INVITATION_NOT_SENT": "Встреча не создана, приглашение не отправлено",
-    "CANDIDATE_NOT_ARRIVED": "Кандидат не пришёл / не откликнулся",
+    "CANDIDATE_NOT_ARRIVED": "Кандидат не явился",
     "CONSENT_DECLINED": "Отказ от участия (согласие не дано)",
+    "CANCELLED": "Собеседование отменено",
     "INVITED": "Приглашение отправлено",
     "CONSENT_GRANTED": "Согласие получено",
 }
 WAIT_RU = {
-    "arrival": "Приглашение отправлено — ожидается подключение кандидата",
+    # «ожидается подключение кандидата» — только когда ссылка Телемоста уже у кандидата (см. _bot_status_text)
+    "arrival": "Встреча запланирована",
     "consent": "Ожидается согласие кандидата",
-    "bot_wait": "Согласие получено — ожидается подключение AI-HR к встрече",
+    "slot_wait": "Встреча запланирована",
+    "bot_wait": "Ожидается подключение AI-HR к встрече",
+    "ready": "Ожидается готовность кандидата начать собеседование",
     "answer": "Идёт собеседование — AI-HR ждёт ответа кандидата",
     "hr_control": "Пауза: разговор ведёт HR-специалист",
     "reconnect": "Обрыв связи — ожидается переподключение",
@@ -94,8 +98,12 @@ WAIT_RU = {
 
 def waiting_kind(value) -> str:
     v = value if isinstance(value, dict) else {"say": str(value)}
+    if v.get("await_slot"):
+        return "slot_wait"
     if v.get("await_bot"):
         return "bot_wait"
+    if v.get("await_ready"):
+        return "ready"
     if "consent_button" in v:
         return "consent"
     if "invitation" in v:
@@ -364,6 +372,20 @@ class Engine:
     # ---------------------------------------------------------------- state -> app tables
     def sync(self, sid: str) -> None:
         s = self.store.session(sid)
+        # принудительное завершение до вопросов (отмена / неявка): не поднимать снова interrupt «идёт / ожидание»
+        if s and s.get("ended_at"):
+            try:
+                if json.loads(s.get("waiting") or "{}").get("kind") == "finished":
+                    # но решение менеджера после «без решения» пишется через update_state —
+                    # status сессии всё равно нужно подтянуть (иначе вечно «Ожидает решения»)
+                    v = self.values(sid) or {}
+                    if v:
+                        status = self.final_status(v)
+                        if status and status != (s.get("status") or ""):
+                            self.store.update_session(sid, status=status)
+                    return
+            except Exception:  # noqa: BLE001
+                pass
         snap = self.snapshot(sid)
         v = snap["values"]
         it = snap["interrupt"]
@@ -376,8 +398,9 @@ class Engine:
                        "events": it.get("events") if isinstance(it, dict) else None}
             if prev.get("id") != key:
                 self.store.event(sid, "graph", "interrupt", {"kind": kind, "say": say})
-                if kind in ("answer", "consent") and say and not say.startswith("("):
-                    self._bot_say(sid, say, kind="question" if kind == "answer" else "notice")
+                # ready тоже озвучиваем: иначе «скажите готов» только в UI, а в messages/TTS не попадает
+                if kind in ("answer", "consent", "ready") and say and not say.startswith("("):
+                    self._bot_say(sid, say, kind="question" if kind in ("answer", "ready") else "notice")
                 elif say:
                     self.store.message(sid, "система", say, kind="system")
                 if kind == "decision":

@@ -1,15 +1,40 @@
 """Branch tests: consent refusal (FR-005/006) and time-limit ending (FR-030, NFR-003). Run inside chat_web."""
 import json, sys, time
 sys.path.insert(0, "/app/tests_aihr")
-from e2e_test import client, check, wait, say_audio, cand_wait_bot, REPORT, OUT
+from e2e_test import client, check, wait, say_audio, cand_wait_bot, REPORT, OUT, ekb_slot
 
-BODY = {"video_mode": "browser", "vacancy_id": "uchet-1c", "email": "branch@example.com", "corpus_id": 3051, "interview_datetime": "2026-12-19 10:00",
-        "timezone": "Asia/Yekaterinburg (UTC+5)", "key_questions": [], "time_limit_min": 30}
+BODY = {"video_mode": "browser", "vacancy_id": "uchet-1c", "email": "branch@example.com",
+        "candidate_name": "Веткин Ветр Ветрович", "corpus_id": 3051,
+        "interview_datetime": ekb_slot(2), "timezone": "Asia/Yekaterinburg (UTC+5)",
+        "key_questions": [], "time_limit_min": 30}
+
 
 def new_session(hr):
-    r = hr.post("/api/app/sessions", json=BODY).json(); sid = r["session_id"]; token = r["candidate_link"].split("/")[-1]
+    body = {**BODY, "interview_datetime": ekb_slot(2), "email": f"branch{int(time.time())}@example.com"}
+    r = hr.post("/api/app/sessions", json=body)
+    if r.status_code == 409:
+        body["interview_datetime"] = ekb_slot(40)
+        r = hr.post("/api/app/sessions", json=body)
+    payload = r.json()
+    if "session_id" not in payload:
+        raise RuntimeError(payload)
+    sid, token = payload["session_id"], payload["candidate_link"].split("/")[-1]
     wait(hr, sid, lambda d: d["waiting"].get("kind") == "arrival", 900, "arrival")
     return sid, token
+
+
+def wait_interview_start(cc, token, timeout=300):
+    """После согласия ждём slot_open → ready/answer (не раньше назначенного времени)."""
+    st = None
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        st = cc.get(f"/api/app/c/{token}").json()
+        w = st.get("waiting")
+        if not st.get("busy") and w in ("ready", "answer"):
+            return st
+        time.sleep(1)
+    return st
+
 
 def main():
     hr = client("hr1")
@@ -30,7 +55,13 @@ def main():
     cc.post(f"/api/app/c/{token}/join").raise_for_status()
     wait(hr, sid, lambda d: d["waiting"].get("kind") == "consent", 300, "consent")
     cc.post(f"/api/app/c/{token}/consent", json={"agree": True}).raise_for_status()
-    st, bots, _ = cand_wait_bot(cc, token, 0, 600)
+    st = wait_interview_start(cc, token, 300)
+    if st and st.get("waiting") == "ready":
+        last = max([m["id"] for m in st.get("messages") or []] or [0])
+        webm, _ = say_audio("Да, я готов начать собеседование.", "branch_ready")
+        with open(webm, "rb") as f:
+            cc.post(f"/api/app/c/{token}/audio", files={"file": ("a.webm", f, "audio/webm")}).raise_for_status()
+        st, bots, _ = cand_wait_bot(cc, token, last, 600)
     webm, _ = say_audio("Последние четыре года работаю специалистом по учёту в торговой компании и веду первичные документы в 1С.", "branch_a1")
     last = max(m["id"] for m in st["messages"])
     with open(webm, "rb") as f:

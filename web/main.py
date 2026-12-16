@@ -123,7 +123,7 @@ app.include_router(aihr_router)
 app.include_router(hw13_router)
 
 # Основное веб-приложение AI-HR по ТЗ (роли, голосовое собеседование) — только через графы LangGraph из Lab10 (HW15)
-from aihr_app import router as aihr_app_router, agent_available  # noqa: E402
+from aihr_app import router as aihr_app_router, agent_available, _health_payload  # noqa: E402
 app.include_router(aihr_app_router)
 
 
@@ -283,11 +283,13 @@ async def chat(request: ChatRequest):
 
 @app.get("/health")
 async def health():
-    # ТЗ 4.1: 200 {"status":"ok"}, когда процесс, ASR, LLM, TTS, RAG-индекс и хранилище готовы; иначе 503 {"status":"unavailable"}
+    # ТЗ 4.1 / FR-026: 200 ok — готов; 200 warming — прогрев ASR/TTS (плашка «недоступен» не нужна); 503 — реально недоступен
     import anyio
-    ok, _detail = await anyio.to_thread.run_sync(agent_available)
-    if not ok:
-        return JSONResponse({"status": "unavailable"}, status_code=503)
+    code, payload = await anyio.to_thread.run_sync(_health_payload)
+    if code == 503 or payload.get("status") == "unavailable":
+        return JSONResponse({"status": "unavailable", "detail": payload.get("detail", "")}, status_code=503)
+    if payload.get("status") == "warming":
+        return {"status": "warming", "detail": payload.get("detail", ""), "provider": _provider_label(), "local": True}
     info = {
         "status": "ok",
         "provider": _provider_label(),

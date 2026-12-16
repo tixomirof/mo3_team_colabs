@@ -31,6 +31,8 @@ th{font-size:12px;color:var(--muted);font-weight:600}tr.sel{background:#fff7e6}t
 .spinner{display:inline-block;width:12px;height:12px;border:2px solid #cbd5e1;border-top-color:var(--orange);border-radius:50%;animation:sp 1s linear infinite}
 @keyframes sp{to{transform:rotate(360deg)}}.tabs{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}
 .tabs button{border:1px solid #cfd6e4;background:#fff;border-radius:16px;padding:4px 12px;cursor:pointer}.tabs button.active{background:var(--navy);color:#fff;border-color:var(--navy)}
+.tabs.sfilt{margin:0 0 12px}
+.live{color:#c62828;font-weight:700;font-size:12px;margin-left:4px}
 .toast{position:fixed;right:20px;bottom:20px;background:var(--navy);color:#fff;padding:10px 16px;border-radius:8px;display:none;max-width:420px;z-index:9}
 .score{font-size:22px;font-weight:700;color:var(--navy)}.note{background:#fff7e6;border-left:3px solid var(--orange);padding:8px 12px;font-size:13px;margin:8px 0}
 img.graph{max-width:100%;border:1px solid var(--line);border-radius:8px;background:#fff}

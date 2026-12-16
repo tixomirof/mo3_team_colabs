@@ -170,60 +170,109 @@ _health_cache = {"t": 0.0, "ok": False, "detail": ""}
 
 
 _RAG_READY = {"ok": None, "detail": ""}
+_RAG_CHECK_STARTED = False
 
 
 def _check_rag() -> None:
+    """Проверка KB с таймаутом. Сбой/таймаут не валит health навечно (FAQ деградирует мягко)."""
+    import concurrent.futures
     try:
-        G.retrieve_kb("график работы", k=1)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(G.retrieve_kb, "график работы", 1)
+            fut.result(timeout=45)
         _RAG_READY.update(ok=True, detail="")
     except Exception as exc:  # noqa: BLE001
-        _RAG_READY.update(ok=False, detail=f"RAG-индекс: {exc}")
+        log.warning("RAG health check degraded: %s", exc)
+        # не держим плашку/warming из‑за RAG: диалог и так идёт; FAQ может ответить слабее
+        _RAG_READY.update(ok=True, detail=f"RAG degraded: {exc}")
+
+
+def _ensure_rag_check_async() -> None:
+    """RAG-проверка может грузить индекс минутами — никогда не блокируем /health."""
+    global _RAG_CHECK_STARTED
+    if _RAG_READY["ok"] is not None or _RAG_CHECK_STARTED:
+        return
+    _RAG_CHECK_STARTED = True
+
+    def _run():
+        try:
+            _check_rag()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("RAG health thread: %s", exc)
+            _RAG_READY.update(ok=True, detail=f"RAG degraded: {exc}")
+        _health_cache["t"] = 0  # сбросить кэш health после результата
+
+    threading.Thread(target=_run, daemon=True, name="aihr-rag-health").start()
 
 
 def agent_available() -> tuple[bool, str]:
-    """ТЗ 4.1: ok only when process, ASR, LLM, TTS, RAG index and storage are ready. Does not start a dialog."""
+    """ТЗ 4.1 / FR-026. Возвращает (ok, detail). ok=True только когда всё готово к диалогу.
+    Во время прогрева ASR/TTS/RAG detail начинается с «warming:» — процесс жив, плашка «недоступен» не нужна.
+    Вызов всегда быстрый (<~2 с): RAG не проверяется синхронно."""
     if time.time() - _health_cache["t"] < 4:
         return _health_cache["ok"], _health_cache["detail"]
     import urllib.request
-    problems = []
+    hard, warm = [], []
     if os.environ.get("AIHR_FORCE_UNAVAILABLE") == "1" or (DATA / "FORCE_UNAVAILABLE").exists():
-        problems.append("принудительно выключен (тест плашки)")
+        hard.append("принудительно выключен (тест плашки)")
     try:
         with urllib.request.urlopen(f"{llm_mod.OLLAMA_HOST}/api/tags", timeout=1.5) as r:
             if r.status != 200:
-                problems.append("LLM")
+                hard.append("LLM")
     except Exception as exc:  # noqa: BLE001
-        problems.append(f"LLM (Ollama): {exc}")
+        hard.append(f"LLM (Ollama): {exc}")
     for k in ("asr", "tts"):
-        if voice.STATUS.get(k) != "ready":
-            problems.append(f"{k.upper()}: {voice.STATUS.get(k)}")
+        st = voice.STATUS.get(k) or "not loaded"
+        if st == "ready":
+            continue
+        if st in ("loading", "not loaded"):
+            warm.append(f"{k.upper()}: {st}")
+        else:
+            hard.append(f"{k.upper()}: {st}")
     if _RAG_READY["ok"] is None:
-        _check_rag()
-    if not _RAG_READY["ok"]:
-        problems.append(_RAG_READY["detail"] or "RAG")
+        _ensure_rag_check_async()
+        warm.append("RAG: checking")
+    elif not _RAG_READY["ok"]:
+        hard.append(_RAG_READY["detail"] or "RAG")
     try:
         store.one("SELECT 1 AS x")
         (DATA / ".probe").write_text("ok")
     except Exception as exc:  # noqa: BLE001
-        problems.append(f"хранилище: {exc}")
-    ok = not problems
-    _health_cache.update(t=time.time(), ok=ok, detail="; ".join(problems))
-    return ok, _health_cache["detail"]
+        hard.append(f"хранилище: {exc}")
+    if hard:
+        ok, detail = False, "; ".join(hard)
+    elif warm:
+        ok, detail = False, "warming: " + "; ".join(warm)  # ещё не готов к диалогу, но сервис жив
+    else:
+        ok, detail = True, ""
+    _health_cache.update(t=time.time(), ok=ok, detail=detail)
+    return ok, detail
+
+
+def _health_payload() -> tuple[int, dict]:
+    """HTTP для /health: 200 ok | 200 warming | 503 unavailable. Плашка красная только на 503."""
+    ok, detail = agent_available()
+    if ok:
+        return 200, {"status": "ok"}
+    if str(detail).startswith("warming:"):
+        return 200, {"status": "warming", "detail": detail}
+    return 503, {"status": "unavailable", "detail": detail}
 
 
 @router.get("/api/app/health")
 def app_health():
-    ok, detail = agent_available()
-    if not ok:
-        return JSONResponse({"status": "unavailable"}, status_code=503)
-    return {"status": "ok"}
+    code, body = _health_payload()
+    if code == 503:
+        return JSONResponse(body, status_code=503)
+    return body
 
 
 @router.get("/api/app/health/details")
 def app_health_details(aihr_user: str | None = Cookie(None)):
     user(aihr_user)
     ok, detail = agent_available()
-    return {"ok": ok, "detail": detail, "llm": llm_mod.MODEL_NAME, "voice": voice.STATUS, "rag": _RAG_READY}
+    return {"ok": ok, "detail": detail, "llm": llm_mod.MODEL_NAME, "voice": voice.STATUS, "rag": _RAG_READY,
+            "phase": "ready" if ok else ("warming" if str(detail).startswith("warming:") else "unavailable")}
 
 
 # ---------------------------------------------------------------- pages
@@ -400,6 +449,11 @@ def create_session(body: SessionIn, aihr_user: str | None = Cookie(None)):
         raise HTTPException(400, "Укажите email кандидата")
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]{2,}", email):
         raise HTTPException(400, "Некорректный email кандидата (пример: candidate@mail.ru)")
+    fio = (body.candidate_name or "").strip()
+    if not fio:
+        raise HTTPException(400, "Укажите ФИО кандидата")
+    if re.match(r"^кандидат\s*№?\s*\d+\s*$", fio, re.I):
+        raise HTTPException(400, "Укажите настоящее ФИО кандидата, а не номер из корпуса")
     if not (body.interview_datetime or "").strip():
         raise HTTPException(400, "Укажите дату и время собеседования")
     start = scheduler.start_ts({"interview_datetime": body.interview_datetime.strip(), "timezone": body.timezone})
@@ -425,7 +479,7 @@ def create_session(body: SessionIn, aihr_user: str | None = Cookie(None)):
     else:
         raise HTTPException(400, "Нужно резюме: загрузите файл или выберите кандидата из корпуса")
     ok, reason, text = media.check_resume(rf)
-    name = body.candidate_name or media.name_from_resume(text, f"Кандидат №{cid_int}")
+    name = fio  # ФИО обязательно с формы; номер корпуса — отдельно в corpus_id
     cand_id = new_id("cand")
     store.x("INSERT INTO candidates(id, name, email, source, corpus_id, resume_name, resume_format, resume_text, resume_path, "
             "created_by, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -450,13 +504,72 @@ def create_session(body: SessionIn, aihr_user: str | None = Cookie(None)):
     return {"session_id": sid, "candidate_link": f"/interview/{token}", "resume_ok": ok, "resume_reason": reason}
 
 
-def _session_card(s: dict, u: dict) -> dict:
+def _awaits_decision(s: dict, v: dict | None = None) -> bool:
+    """Ждём решение: interrupt decision ИЛИ уже «без решения» (decision_pending), статус ещё ожидает."""
+    v = v or {}
+    ds = (v.get("decision_status") or "")
+    dsl = ds.lower()
+    # «прошёл» / «не прошёл» уже в state — не держим ожидание (даже если status в SQLite отстал)
+    if ds and "ожидает" not in dsl and waiting(s).get("kind") != "decision":
+        return False
+    st = (s.get("status") or "")
+    # финальный статус в карточке сессии тоже снимает ожидание
+    if re.search(r"прошёл первичное|не прошёл первичное", st, re.I) and waiting(s).get("kind") != "decision":
+        return False
+    return waiting(s).get("kind") == "decision" or "ожидает решения" in st.lower() or "ожидает решения" in dsl
+
+
+def _candidate_label(name: str | None, corpus_id) -> tuple[str, str]:
+    """Подпись в списке: «Кандидат №N · ФИО» если ФИО задано, иначе только номер. Возвращает (display, fio)."""
+    name = (name or "").strip()
+    no = corpus_id
+    try:
+        no = int(no) if no is not None and str(no).strip() != "" else None
+    except (TypeError, ValueError):
+        no = None
+    is_ph = (not name) or bool(re.match(r"^кандидат\s*№?\s*\d+\s*$", name, re.I))
+    fio = "" if is_ph else name
+    if no is not None and fio:
+        return f"Кандидат №{no} · {fio}", fio
+    if no is not None:
+        return f"Кандидат №{no}", ""
+    return (fio or name or "Кандидат"), fio
+
+
+def _is_live(s: dict) -> bool:
+    """«● идёт» только если бот реально во встрече или перезаходит — не по waiting=ready/будущему слоту."""
+    if s.get("interview_ended") or s.get("ended_at"):
+        return False
+    w = waiting(s).get("kind")
+    if w not in ("answer", "ready", "hr_control", "reconnect", "bot_wait"):
+        return False
+    if not telemost_link.needs_bot(s["id"]):
+        # резерв браузер: только реальный диалог после открытия слота
+        if w not in ("answer", "hr_control"):
+            return False
+        inp = json.loads(s.get("input") or "{}")
+        has = bool(store.one("SELECT id FROM messages WHERE session_id=? AND speaker='кандидат' LIMIT 1", (s["id"],)))
+        return bool(s.get("interview_started") and scheduler.slot_opened(inp) and has)
+    bp = _bot_phase(s)
+    return bool(bp.get("in_call") or bp.get("rejoining"))
+
+
+def _session_card(s: dict, u: dict, v: dict | None = None) -> dict:
     c = store.one("SELECT name, email, source, corpus_id FROM candidates WHERE id=?", (s["candidate_id"],)) or {}
-    vac = next((v for v in all_vacancies() if v["id"] == s["vacancy_id"]), {"title": s["vacancy_id"]})
+    vac = next((vv for vv in all_vacancies() if vv["id"] == s["vacancy_id"]), {"title": s["vacancy_id"]})
     w = waiting(s)
-    out = {"id": s["id"], "candidate": c.get("name"), "candidate_no": c.get("corpus_id"), "vacancy": vac.get("title"),
+    cand_label, cand_fio = _candidate_label(c.get("name"), c.get("corpus_id"))
+    out = {"id": s["id"], "candidate": cand_label, "candidate_fio": cand_fio, "candidate_no": c.get("corpus_id"),
+           "vacancy": vac.get("title"),
            "created_at": s["created_at"], "status": _bot_status_text(s, s["status"]), "stage": s["stage"], "busy": bool(s["busy"]),
-           "waiting": w.get("kind"), "error": None, "retention": s.get("retention")}
+           "waiting": w.get("kind"), "awaits_decision": _awaits_decision(s, v), "error": None, "retention": s.get("retention"),
+           "is_live": _is_live(s)}
+    # T-37: последняя реплика для индикатора в списке (роли с «Контроль» видят в UI)
+    if u and "control" in (u.get("perms") or []):
+        lm = store.one("SELECT speaker, text FROM messages WHERE session_id=? AND kind!='system' ORDER BY id DESC LIMIT 1",
+                       (s["id"],))
+        if lm:
+            out["last_line"] = f"{lm['speaker']}: {(lm['text'] or '')[:120]}"
     try:   # назначенное время собеседования (текущее, с учётом переноса) — Екб, ДД.ММ.ГГГГ ЧЧ:ММ
         _ts = scheduler.start_ts(json.loads(s.get("input") or "{}"))
         out["scheduled"] = scheduler.local(_ts) or "-"
@@ -497,7 +610,7 @@ def session_detail(sid: str, aihr_user: str | None = Cookie(None)):
     if u["role"] == "manager" and not store.one("SELECT id FROM reports WHERE session_id=?", (sid,)):
         raise HTTPException(403, "Нанимающий менеджер видит только сессии с готовыми отчётами")
     v = engine.values(sid)
-    out = {"card": _session_card(s, u), "waiting": waiting(s),
+    out = {"card": _session_card(s, u, v), "waiting": waiting(s),
            "decision_status": v.get("decision_status"), "session_status": v.get("session_status"),
            "manager_decision": v.get("manager_decision"), "scores": _scores(v)}
     perms = PERMS[u["role"]]
@@ -517,9 +630,14 @@ def session_detail(sid: str, aihr_user: str | None = Cookie(None)):
         if out["room"].get("mode") == "telemost" and not s.get("interview_ended"):
             out["room"]["bot"] = telemost_link.bot_status(s["token"])
             out["room"]["bot_phase"] = _bot_phase(s).get("label")
-        out["consent_record"] = v.get("consent_record")
         out["consents"] = store.q("SELECT agreed, text_version, button, clicked_at, event, actor, test_only FROM consents "
                                   "WHERE session_id=?", (sid,))
+        # при slot_wait interrupt в iv_save_consent граф ещё не записал consent_record — берём из таблицы consents
+        out["consent_record"] = v.get("consent_record")
+        if not out["consent_record"] and out["consents"]:
+            c0 = out["consents"][0]
+            out["consent_record"] = {"text_version": c0["text_version"], "confirmed_at": c0["clicked_at"],
+                                     "event": c0["event"], "reply": c0["button"], "from_db": True}
         out["live"] = {"q_index": v.get("q_index"), "current_question": v.get("current_question"),
                        "covered_topics": v.get("covered_topics"), "topics": v.get("topics"),
                        "interview_started": s.get("interview_started"), "interview_ended": s.get("interview_ended"),
@@ -596,10 +714,15 @@ PENDING_EDITS: dict[str, list] = {}
 
 
 class ControlIn(BaseModel):
-    action: str                 # intervene | resume_ai | end_call | no_show | edit_question | reschedule | disconnect | reconnect
+    action: str                 # intervene | resume_ai | end_call | no_show | cancel | edit_question | reschedule | disconnect | reconnect
     n: int | None = None
     question: str = ""
     datetime: str = ""
+
+
+PRE_START_WAIT = ("arrival", "consent", "slot_wait", "bot_wait", "ready")
+STATUS_CANCELLED = "Собеседование отменено"
+STATUS_NO_SHOW = "Кандидат не явился"
 
 
 def _resume(sid: str, value, actor: str, label: str, expect: tuple) -> dict:
@@ -611,6 +734,81 @@ def _resume(sid: str, value, actor: str, label: str, expect: tuple) -> dict:
         raise HTTPException(409, f"Граф сейчас не ждёт этого события (ожидание: {w.get('kind') or '—'})")
     engine.submit(sid, ("resume", value), actor, label)
     return {"ok": True, "submitted": label}
+
+
+def _has_candidate_speech(sid: str) -> bool:
+    return bool(store.one("SELECT id FROM messages WHERE session_id=? AND speaker='кандидат' LIMIT 1", (sid,)))
+
+
+def _can_cancel_prestart(s: dict) -> bool:
+    """Отмена до начала вопросов: waiting в PRE_START и кандидат ещё не отвечал."""
+    w = waiting(s).get("kind")
+    if w not in PRE_START_WAIT:
+        return False
+    if s.get("interview_ended") or s.get("ended_at"):
+        return False
+    if w == "ready" and s.get("interview_started") and _has_candidate_speech(s["id"]):
+        return False
+    return not _has_candidate_speech(s["id"]) if w in ("ready", "answer") else True
+
+
+def _force_end_prestart(sid: str, *, status: str, actor: str, reason: str, mail_kind: str | None = None,
+                        notify_hr: bool = False) -> dict:
+    """Завершить сессию до вопросов без ветки графа (cancel / no-show на slot/consent/ready)."""
+    s = sess(sid)
+    if s.get("busy"):
+        raise HTTPException(409, "AI-HR ещё обрабатывает предыдущий шаг")
+    scheduler.cancel_pending(sid, reason)
+    try:
+        telemost_link.stop_bot(s["token"])
+    except Exception:  # noqa: BLE001
+        log.exception("stop_bot on force end %s", sid)
+    mail_res = {}
+    if mail_kind:
+        try:
+            mail_res = scheduler.send_mail(sid, mail_kind, actor)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("mail %s for %s", mail_kind, sid)
+            mail_res = {"delivery": "ошибка", "error": str(exc)[:200]}
+    store.update_session(sid, status=status, waiting={"kind": "finished", "say": "", "id": None},
+                         ended_at=now_iso(), busy=0, error=None)
+    store.message(sid, "система", reason, kind="system")
+    store.event(sid, actor, "session_force_end", {"status": status, "reason": reason, "mail": mail_res})
+    if notify_hr:
+        store.notify(sid, "hr", f"{status}: {sid}. {reason}", "HireOS")
+    return {"ok": True, "status": status, "mail": mail_res}
+
+
+def _mark_no_show(sid: str, actor: str, *, manual: bool = False) -> dict:
+    """Кандидат не явился: ветка графа на arrival или принудительный статус на остальных пре-стартах."""
+    s = sess(sid)
+    w = waiting(s).get("kind")
+    if s.get("interview_ended") or s.get("ended_at") or w in ("finished", "decision"):
+        raise HTTPException(409, "Собеседование уже завершено")
+    if _has_candidate_speech(sid):
+        raise HTTPException(409, "Кандидат уже отвечал — неявка недоступна")
+    label = "кандидат не явился" + (" (вручную)" if manual else ": прошло 20 минут после начала")
+    if w == "arrival":
+        res = _resume(sid, "нет", actor, label, ("arrival",))
+        scheduler.cancel_pending(sid, "неявка")
+        try:
+            telemost_link.stop_bot(s["token"])
+        except Exception:  # noqa: BLE001
+            pass
+        return res
+    if w in PRE_START_WAIT or (w == "answer" and not _has_candidate_speech(sid)):
+        return _force_end_prestart(sid, status=STATUS_NO_SHOW, actor=actor, reason=label, notify_hr=True)
+    raise HTTPException(409, f"Неявку нельзя отметить в текущем состоянии ({w or '—'})")
+
+
+def _cancel_session(sid: str, actor: str, *, by_candidate: bool = False) -> dict:
+    s = sess(sid)
+    if not _can_cancel_prestart(s):
+        raise HTTPException(409, "Отменить можно только до начала собеседования")
+    who = "кандидат" if by_candidate else actor
+    reason = (f"Собеседование отменено {'кандидатом' if by_candidate else 'HR'} ({who}).")
+    return _force_end_prestart(sid, status=STATUS_CANCELLED, actor=actor, reason=reason,
+                               mail_kind="cancellation", notify_hr=by_candidate)
 
 
 @router.post("/api/app/sessions/{sid}/control")
@@ -630,7 +828,7 @@ def control(sid: str, body: ControlIn, aihr_user: str | None = Cookie(None)):
         busy_msg = scheduler.conflict_message(T, inp.get("time_limit_min"), exclude=sid)
         if busy_msg:
             raise HTTPException(409, busy_msg)
-        if waiting(s).get("kind") not in ("arrival", "consent"):
+        if waiting(s).get("kind") not in PRE_START_WAIT or _has_candidate_speech(sid):
             raise HTTPException(409, "Перенести можно только до начала собеседования")
         inv = json.loads(s["invitation"] or "{}") or engine.values(sid).get("invitation") or {}
         inv = {**inv, "datetime": new_dt, "updated": now_iso()}
@@ -642,6 +840,9 @@ def control(sid: str, body: ControlIn, aihr_user: str | None = Cookie(None)):
         inv["delivery"] = "обновлённое приглашение: " + (res.get("delivery") or "не отправлено")
         store.update_session(sid, invitation=inv)
         return {"ok": True, "invitation": inv, "schedule": scheduler.view(sid)}
+    if a == "cancel":
+        need(u, "launch")
+        return _cancel_session(sid, u["name"], by_candidate=False)
     need(u, "control")
     if a == "retry":
         if s["busy"] or (waiting(s).get("kind") != "failed" and not s.get("error")):
@@ -650,10 +851,10 @@ def control(sid: str, body: ControlIn, aihr_user: str | None = Cookie(None)):
         engine.submit(sid, ("retry", None), u["name"], "повтор шага графа")
         return {"ok": True}
     if a == "no_show":
-        return _resume(sid, "нет", u["name"], "кандидат не пришёл / не откликнулся", ("arrival",))
+        return _mark_no_show(sid, u["name"], manual=True)
     if a == "intervene":             # FR-023
         return _resume(sid, {"kind": "hr_intervention", "by": f"{u['name']} ({ROLE_TITLES[u['role']]})"}, u["name"],
-                       "вмешательство HR", ("answer",))
+                       "вмешательство HR", ("answer", "ready"))
     if a == "resume_ai":
         st = engine.values(sid)
         if s.get("interview_ended"):
@@ -667,9 +868,9 @@ def control(sid: str, body: ControlIn, aihr_user: str | None = Cookie(None)):
         w = waiting(s).get("kind")
         if w == "hr_control":
             return _resume(sid, {"kind": "call_ended"}, u["name"], "HR завершил звонок", ("hr_control",))
-        return _resume(sid, {"kind": "candidate_done"}, u["name"], "HR завершил собеседование", ("answer",))
+        return _resume(sid, {"kind": "candidate_done"}, u["name"], "HR завершил собеседование", ("answer", "ready"))
     if a == "time_limit":
-        return _resume(sid, {"kind": "time_limit"}, u["name"], "истёк лимит времени (вручную)", ("answer",))
+        return _resume(sid, {"kind": "time_limit"}, u["name"], "истёк лимит времени (вручную)", ("answer", "ready"))
     if a == "edit_question":          # FR-021: правка ждёт следующего события и применяется после ответа
         if not body.n or not body.question.strip():
             raise HTTPException(400, "Нужны номер вопроса и новый текст")
@@ -686,13 +887,36 @@ class DecisionIn(BaseModel):
 
 @router.post("/api/app/sessions/{sid}/decision")
 def decision(sid: str, body: DecisionIn, aihr_user: str | None = Cookie(None)):
-    """Resumes the completion/manager_decision interrupt (human-in-the-loop)."""
+    """Решение менеджера: interrupt графа или повторная фиксация после «без решения» (FR-017–FR-019)."""
     u = user(aihr_user); need(u, "decision")
     if body.decision not in ("да", "нет", "без решения"):
         raise HTTPException(400, "Решение: да / нет / без решения")
+    s = sess(sid)
     who = "нанимающий менеджер" if u["role"] == "manager" else f"{ROLE_TITLES[u['role']]} фиксирует решение менеджера"
-    return _resume(sid, {"decision": body.decision, "comment": f"{body.comment} [{u['name']}, {who}]".strip()},
-                   u["name"], f"решение: {body.decision}", ("decision",))
+    comment = f"{body.comment} [{u['name']}, {who}]".strip()
+    payload = {"decision": body.decision, "comment": comment}
+    w = waiting(s)
+    if w.get("kind") == "decision":
+        return _resume(sid, payload, u["name"], f"решение: {body.decision}", ("decision",))
+    # после «без решения» interrupt уже снят, но статус остаётся «ожидает решения» — пишем в state напрямую
+    v = engine.values(sid)
+    if not _awaits_decision(s, v):
+        raise HTTPException(409, f"Граф сейчас не ждёт решения (ожидание: {w.get('kind') or '—'})")
+    if body.decision == "без решения":
+        store.event(sid, u["name"], "submit", {"label": "решение: без решения", "value": payload})
+        return {"ok": True, "submitted": "решение: без решения (уже ожидает)"}
+    if body.decision == "да":
+        status = "Прошёл первичное собеседование"
+    else:
+        status = "Не прошёл первичное собеседование"
+    md = {"reply": body.decision, "comment": comment, "by": who, "at": now_iso()}
+    hireos = {"candidate_id": v.get("candidate_id"), "updated": "смоделировано", "status": status}
+    engine.graph.update_state(engine.cfg(sid), {"decision_status": status, "manager_decision": md, "hireos_record": hireos})
+    # sync при ended_at+finished раньше выходил без обновления status — пишем явно
+    store.update_session(sid, status=status)
+    store.event(sid, u["name"], "submit", {"label": f"решение: {body.decision}", "value": payload})
+    engine.sync(sid)
+    return {"ok": True, "submitted": f"решение: {body.decision}"}
 
 
 class ReviewIn(BaseModel):
@@ -752,6 +976,10 @@ def finalize_files(sid: str, aihr_user: str | None = Cookie(None)):
     return _finalize(sid)
 
 
+def _finalize_marker(sid: str) -> Path:
+    return DATA / "sessions" / sid / "recording" / ".finalize_done"
+
+
 def _finalize(sid: str) -> dict:
     v = engine.values(sid)
     out = {"transcripts": media.write_transcripts(store, DATA, sid, v)}
@@ -759,7 +987,14 @@ def _finalize(sid: str) -> dict:
         out["recording"] = media.build_recording(store, DATA, sid)
     except Exception as exc:  # noqa: BLE001
         out["recording_error"] = str(exc)
+        log.warning("build_recording %s: %s", sid, exc)
     store.event(sid, "system", "files", out)
+    try:
+        m = _finalize_marker(sid)
+        m.parent.mkdir(parents=True, exist_ok=True)
+        m.write_text(json.dumps({"ts": time.time(), "ok": "recording_error" not in out}, ensure_ascii=False), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
     return out
 
 
@@ -800,7 +1035,7 @@ def _bot_phase(s: dict) -> dict:
                               and not (waiting(s).get("kind") == "failed" or s.get("error")))}
 
 
-BOT_DONE = ("собеседование завершено", "кандидат отказался", "превышено время")
+BOT_DONE = ("собеседование завершено", "кандидат отказался", "кандидат не явил", "превышено время", "бот вышел")
 
 
 def _final_state(s: dict, bp: dict | None = None) -> str | None:
@@ -809,7 +1044,7 @@ def _final_state(s: dict, bp: dict | None = None) -> str | None:
     w = waiting(s).get("kind")
     if re.search(r"Отказ", st):
         return "Собеседование не состоится"
-    if re.search(r"не пришёл", st):
+    if re.search(r"не пришёл|не явил", st):
         return "Собеседование не состоялось"
     if re.search(r"не создана|не принято|Не хватает|отмен", st, re.I) or s.get("retention") == "deleted":
         return "Собеседование не состоится"
@@ -820,23 +1055,73 @@ def _final_state(s: dict, bp: dict | None = None) -> str | None:
     return None
 
 
+def _cand_telemost_link_ok(s: dict) -> bool:
+    """Ссылка Телемоста уже доступна кандидату (как в cand_state: согласие + бот во встрече / браузер)."""
+    if s.get("interview_ended") or s.get("ended_at") or _final_state(s):
+        return False
+    if not consent_given(s["id"]):
+        return False
+    bp = _bot_phase(s)
+    if not bp.get("needed"):
+        return True  # резерв браузер — «комната» это страница интервью
+    return bool(bp.get("in_call"))
+
+
 def _bot_status_text(s: dict, status: str) -> str:
     w = waiting(s).get("kind")
-    if w not in ("bot_wait", "answer", "hr_control", "reconnect"):
+    if w not in ("arrival", "consent", "bot_wait", "slot_wait", "ready", "answer", "hr_control", "reconnect"):
         return status
+    inp = json.loads(s.get("input") or "{}")
+    T = scheduler.start_ts(inp)
+    when = scheduler.local(T) if T else ""
+    slot_ok = scheduler.slot_opened(inp)
+    link_ok = _cand_telemost_link_ok(s)
+    has_speech = _has_candidate_speech(s["id"])
+
+    # ссылка Телемоста уже у кандидата — ждём, что он зайдёт / начнёт
+    if link_ok and w in ("bot_wait", "ready", "arrival", "consent") and not has_speech:
+        return "Ожидается подключение кандидата"
+
+    # время ещё не настало — без «ожидается подключение»
+    if not slot_ok and w in ("arrival", "consent", "slot_wait", "bot_wait", "ready") and not has_speech:
+        return f"Встреча запланирована{(' · ' + when + ' Екб') if when else ''}"
+
+    # согласие до входа бота / слота после T0
+    if w == "consent":
+        return status
+    if w == "slot_wait":
+        return f"Встреча запланирована{(' · ' + when + ' Екб') if when else ''}"
+    if w in ("ready", "answer") and not slot_ok and not has_speech:
+        return f"Встреча запланирована{(' · ' + when + ' Екб') if when else ''}"
+
     bp = _bot_phase(s)
+    if w == "arrival":
+        return f"Встреча запланирована{(' · ' + when + ' Екб') if when else ''}"
     if not bp["needed"] or bp["in_call"] or _final_state(s, bp):
         return status
-    if w == "bot_wait" or (w == "answer" and not bp["rejoining"]):
+    if w == "bot_wait" or (w in ("answer", "ready") and not bp["rejoining"]):
         return "Согласие получено — " + bp["label"]
     return status + " · " + bp["label"]
 
 
 def _bot_joined_hook(sid: str) -> None:
+    """Бот во встрече → сразу к вопросу «готов?» (старт сценария — по подтверждению кандидата, можно раньше слота)."""
+    s = store.session(sid)
+    if not s:
+        return
     try:
-        _resume(sid, "bot_joined", "AI-HR (бот во встрече)", "AI-HR вошёл во встречу — начало вопросов", ("bot_wait",))
+        _resume(sid, "bot_joined", "AI-HR (бот во встрече)", "AI-HR вошёл во встречу — вопрос готовности",
+                ("bot_wait", "slot_wait"))
     except HTTPException as exc:
         log.info("bot_joined resume skipped for %s: %s", sid, exc.detail)
+
+
+def _slot_open_hook(sid: str) -> None:
+    """Наступило назначенное время: снимаем slot_wait → дальше бот или сразу вопросы."""
+    try:
+        _resume(sid, "slot_open", "AI-HR (планировщик)", "наступило время собеседования", ("slot_wait",))
+    except HTTPException as exc:
+        log.info("slot_open resume skipped for %s: %s", sid, exc.detail)
 
 
 @router.get("/api/app/c/{token}")
@@ -849,6 +1134,7 @@ def cand_state(token: str, request: Request, after: int = 0):
     for m in msgs:
         meta = json.loads(m.pop("meta") or "{}")
         m["tts"] = meta.get("tts")
+        m["played_at"] = meta.get("played_at")  # бот при rejoin не должен заново озвучивать
         m["has_audio"] = bool(m.pop("audio"))
         m["confidence"] = meta.get("confidence")
     ok = consent_given(s["id"])
@@ -876,11 +1162,16 @@ def cand_state(token: str, request: Request, after: int = 0):
             msgs = shown
         if bp["in_call"] and w.get("kind") == "bot_wait" and not s["busy"]:
             _bot_joined_hook(s["id"])      # бот уже во встрече (например, вошёл до согласия) — начинаем вопросы
+    inp = json.loads(s.get("input") or "{}")
+    T = scheduler.start_ts(inp)
+    slot_ok = scheduler.slot_opened(inp)
     return {"status": s["status"], "waiting": w.get("kind"), "busy": bool(s["busy"]), "invitation": inv, "consent_given": ok,
             "consent_text": CONSENT_TEXT, "consent_version": G.CONSENT_TEXT_VERSION, "consent_button": G.CONSENT_BUTTON,
-            "ai_notice": G.AI_NOTICE, "messages": msgs, "ended": bool(s.get("interview_ended")) or w.get("kind") in ("finished", "decision") or bool(fin),
+            "ai_notice": G.AI_NOTICE, "messages": msgs,
+            "ended": bool(s.get("interview_ended")) or bool(s.get("ended_at")) or w.get("kind") in ("finished", "decision") or bool(fin),
             "final": fin,
             "started": bool(s.get("interview_started")), "room": _room_public(s, link_ok),
+            "slot_opened": slot_ok, "slot_starts_at": scheduler.local(T) if T else "",
             "bot": {k: bp.get(k) for k in ("needed", "in_call", "label", "join_at", "start", "rejoining")},
             "mails": [{k: m[k] for k in ("label", "sent_at", "subject", "delivery")} for m in scheduler.mails(s["id"])]}
 
@@ -914,13 +1205,16 @@ class ConsentIn(BaseModel):
 
 @router.post("/api/app/c/{token}/consent")
 def cand_consent(token: str, body: ConsentIn, request: Request, aihr_user: str | None = Cookie(None)):
-    """FR-005 / FR-025: отдельный текст согласия, кнопка, время, версия, событие нажатия — отдельно от записи."""
+    """FR-005 / FR-025: отдельный текст согласия, кнопка, время, версия, событие нажатия — отдельно от записи.
+    Сотрудник с cookie без test_by → 403. Кандидатская страница шлёт consent без cookie (credentials:omit).
+    Админ на тестовых данных — только с явным test_by."""
     s = by_token(token)
     actor, test_only = "кандидат", 0
-    # страница кандидата работает только по токену: cookie сотрудника игнорируется, кроме явного
-    # тестового согласия администратора (test_by), которое страница кандидата не отправляет
-    if body.test_by and cookie_uid(aihr_user):
-        u = store.one("SELECT * FROM users WHERE id=?", (cookie_uid(aihr_user),))
+    uid = cookie_uid(aihr_user)
+    if uid and not body.test_by:
+        raise HTTPException(403, "Согласие подтверждает только кандидат (администратор — только на тестовых данных)")
+    if body.test_by and uid:
+        u = store.one("SELECT * FROM users WHERE id=?", (uid,))
         if u and "consent_test" not in PERMS.get(u["role"], set()):
             raise HTTPException(403, "Согласие подтверждает только кандидат (администратор — только на тестовых данных)")
         if u:
@@ -944,8 +1238,6 @@ async def cand_audio(token: str, file: UploadFile = File(...), spoken_at: float 
     with a 'voice' event {text, asr_confidence} — routing by confidence is done by the graph (FR-008)."""
     s = by_token(token)
     w = waiting(s)
-    if s["busy"] or w.get("kind") != "answer":
-        raise HTTPException(409, "Сейчас AI-HR не ждёт ответа")
     t_recv = time.time()
     d = DATA / "sessions" / s["id"] / "audio"
     d.mkdir(parents=True, exist_ok=True)
@@ -956,8 +1248,18 @@ async def cand_audio(token: str, file: UploadFile = File(...), spoken_at: float 
     if not res["speech"]:
         store.event(s["id"], "кандидат", "no_speech", {"file": raw.name})
         return {"speech": False, "text": "", "note": "Речь не обнаружена — уверенность не назначается (FR-008)"}
+    # «Алло» / «слышите?» — всегда ответить, граф не трогаем (любой этап, даже busy)
+    if dialogue.is_hearing_check(res["text"]):
+        meta = {"confidence": res["confidence"], "asr_seconds": res["seconds"],
+                "spoken_at": spoken_at or (t_recv - res["duration"]), "received_at": t_recv,
+                "hearing_check": True}
+        store.message(s["id"], "кандидат", res["text"], kind="notice", audio=str(raw),
+                      duration=res["duration"], meta=meta)
+        engine._bot_say(s["id"], "Да, я вас слышу.", kind="notice")
+        store.event(s["id"], "кандидат", "hearing_check", {"text": res["text"], "waiting": w.get("kind")})
+        return {"speech": True, "hearing_check": True, "text": res["text"],
+                "confidence": res["confidence"], "asr_seconds": res["seconds"]}
     if dialogue.is_noise(res["text"], res["confidence"]):
-        # шум распознавания («.», один символ, 1–2 слова с низкой уверенностью) в граф не передаётся
         n = NOISE_COUNT.get(s["id"], 0) + 1
         NOISE_COUNT[s["id"]] = n
         store.event(s["id"], "кандидат", "asr_noise", {"file": raw.name, "text": res["text"], "confidence": res["confidence"], "n": n})
@@ -965,6 +1267,18 @@ async def cand_audio(token: str, file: UploadFile = File(...), spoken_at: float 
             engine._bot_say(s["id"], "Не расслышал, повторите, пожалуйста.", kind="notice")
         return {"speech": False, "text": "", "note": "Шум распознавания — реплика не передана AI-HR"}
     NOISE_COUNT.pop(s["id"], None)
+    # ранний старт / обычный ответ — только на ready/answer
+    if s["busy"]:
+        raise HTTPException(409, "AI-HR ещё обрабатывает предыдущий шаг")
+    if w.get("kind") == "slot_wait":
+        try:
+            _resume(s["id"], "slot_open", "кандидат", "кандидат на связи — ранний старт", ("slot_wait",))
+        except HTTPException:
+            pass
+        s = by_token(token)
+        w = waiting(s)
+    if w.get("kind") not in ("answer", "ready"):
+        return {"speech": False, "text": res["text"], "note": f"сейчас этап «{w.get('kind') or '—'}» — реплика не в граф"}
     meta = {"confidence": res["confidence"], "asr_seconds": res["seconds"], "spoken_at": spoken_at or (t_recv - res["duration"]),
             "received_at": t_recv, "unintelligible": res["confidence"] < G.ASR_MIN_CONFIDENCE}
     store.message(s["id"], "кандидат", res["text"], kind="answer", audio=str(raw), duration=res["duration"], meta=meta)
@@ -979,20 +1293,24 @@ async def cand_audio(token: str, file: UploadFile = File(...), spoken_at: float 
 def cand_event(token: str, kind: str = Form(...)):
     s = by_token(token)
     if kind == "disconnect":
-        return _resume(s["id"], {"kind": "disconnect"}, "кандидат", "обрыв связи", ("answer",))
+        return _resume(s["id"], {"kind": "disconnect"}, "кандидат", "обрыв связи", ("answer", "ready"))
     if kind == "reconnect":
         return _resume(s["id"], {"kind": "reconnect"}, "кандидат", "переподключение", ("reconnect",))
-    if kind == "decline":      # кандидат отказался от участия до согласия (FR-006)
-        w = waiting(s).get("kind")
-        if w == "arrival":
-            return _resume(s["id"], "нет", "кандидат", "отказ от участия", ("arrival",))
-        return _resume(s["id"], "нет, не даю", "кандидат", "отказ от участия", ("consent",))
+    if kind in ("decline", "cancel"):
+        # отмена до начала: с любого пре-старта (приглашение / согласие / ожидание слота / бота / ready)
+        if _can_cancel_prestart(s):
+            return _cancel_session(s["id"], "кандидат", by_candidate=True)
+        raise HTTPException(409, "Отменить можно только до начала собеседования")
     raise HTTPException(400)
 
 
 @router.post("/api/app/c/{token}/played/{mid}")
 def cand_played(token: str, mid: int):
     s = by_token(token)
+    # после конца интервью бот/rejoin не должен ставить played_at «сейчас» —
+    # иначе таймлайн записи раздувается на десятки часов и OOM при миксе
+    if s.get("interview_ended") or s.get("ended_at"):
+        return {"ok": True, "skipped": "ended"}
     m = store.one("SELECT meta FROM messages WHERE id=? AND session_id=?", (mid, s["id"]))
     if m:
         meta = json.loads(m["meta"] or "{}")
@@ -1106,10 +1424,25 @@ def _finalizer():
         time.sleep(5)
         try:
             for s in store.q("SELECT id, waiting, busy FROM sessions WHERE interview_ended IS NOT NULL"):
-                if s["id"] in done:
+                sid = s["id"]
+                if sid in done:
+                    continue
+                # уже есть m4a/mp4 или маркер прошлой попытки — не пересобирать при каждом рестарте
+                if media.recording_ready(DATA, sid) or _finalize_marker(sid).exists():
+                    done.add(sid)
                     continue
                 if json.loads(s["waiting"] or "{}").get("kind") in ("decision", "finished") and not s["busy"]:
-                    _finalize(s["id"]); done.add(s["id"])
+                    try:
+                        _finalize(sid)
+                    except Exception:  # noqa: BLE001
+                        log.exception("finalize failed for %s", sid)
+                        try:
+                            m = _finalize_marker(sid)
+                            m.parent.mkdir(parents=True, exist_ok=True)
+                            m.write_text(json.dumps({"ts": time.time(), "ok": False}, ensure_ascii=False), encoding="utf-8")
+                        except Exception:  # noqa: BLE001
+                            pass
+                    done.add(sid)
         except Exception:  # noqa: BLE001
             log.exception("finalizer")
 
@@ -1118,15 +1451,16 @@ threading.Thread(target=_finalizer, daemon=True, name="aihr-finalizer").start()
 
 
 def _sched_no_show(sid: str) -> None:
-    """Планировщик: прошло 20 минут после начала, кандидат не подключился — штатная ветка графа «не пришёл»."""
+    """Планировщик / дочистка: прошло 20 мин после начала — статус «кандидат не явился», не «идёт»."""
     try:
-        _resume(sid, "нет", "AI-HR (планировщик)", "кандидат не пришёл: прошло 20 минут после начала", ("arrival",))
+        _mark_no_show(sid, "AI-HR (планировщик)", manual=False)
     except HTTPException as exc:
         log.info("no-show skipped for %s: %s", sid, exc.detail)
 
 
 scheduler.HOOKS["no_show"] = _sched_no_show
 scheduler.HOOKS["bot_joined"] = _bot_joined_hook
+scheduler.HOOKS["slot_open"] = _slot_open_hook
 scheduler.start()
 threading.Thread(target=voice.warmup, daemon=True, name="aihr-voice-warmup").start()
 

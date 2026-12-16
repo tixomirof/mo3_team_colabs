@@ -1726,18 +1726,67 @@ class InterviewLoopState(TypedDict, total=False):
     partial_fragment: str
     applied_edits: list
     missed_topics: list
+    candidate_ready: bool
+    ready_prompted: bool
     trace: Trace
 
 def scenario_snapshot(state: InterviewLoopState) -> dict:
     return {"at_question": state.get("q_index", 0) + 1,
             "scenario": [dict(q) for q in state.get("scenario_saved", [])]}
 
+def is_ready_to_start(text: str) -> bool:
+    """Кандидат явно сказал, что готов начать собеседование (не просто поздоровался)."""
+    t = re.sub(r"\s+", " ", (text or "").strip().lower().replace("ё", "е"))
+    if not t or len(t) < 2:
+        return False
+    if re.search(r"\bне\s+готов|\bне\s+готова|\bне\s+сейчас|\bподождите|\bминутку|\bсекунду|\bпозже\b", t):
+        return False
+    if re.search(r"\bготов[аы]?\b|\bначнем\b|\bначинаем\b|\bпоехали\b|\bможно\s+начина|\bдавайте\s+нач", t):
+        return True
+    if re.fullmatch(r"(да|ага|угу|ок|окей|хорошо|давайте)([.!?…]*)", t):
+        return True
+    return False
+
 def il_start_recording(state: InterviewLoopState) -> dict:
     """«Кандидат подключился к видеозвонку в Яндекс Телемосте» → «Начать запись» (после согласия)."""
     return {"recording": True, "covered_topics": [], "q_index": -1, "transcript": [], "qa_log": [],
             "scenario_versions": [], "pending_hr_edits": [], "incomplete_answers": [], "hr_interventions": [],
             "technical_issues": [], "repeat_done": False, "answer_saved": False, "followup_asked": False,
-            "candidate_questions_offered": False, "end_reason": ""}
+            "candidate_questions_offered": False, "end_reason": "",
+            "candidate_ready": False, "ready_prompted": False}
+
+def il_ask_ready(state: InterviewLoopState) -> dict:
+    """Спросить готовность: с момента входа кандидата; неясный ответ → переспрос; явное «готов» → старт (можно раньше слота)."""
+    if state.get("ready_prompted"):
+        msg = ("Не услышала явного подтверждения. "
+               "Скажите коротко «готов» или «давайте начнём» — тогда начну вопросы.")
+    else:
+        msg = ("Здравствуйте! Я AI-HR. Можем начать, когда скажете. "
+               "Скажите «готов» или «давайте начнём» — и перейдём к вопросам.")
+    return {"bot_message": msg, "ready_prompted": True, "candidate_ready": False}
+
+def il_wait_ready_event(state: InterviewLoopState) -> dict:
+    """Ждём голос кандидата о готовности (или служебное событие звонка). Без лимита попыток."""
+    raw = interrupt({"say": state.get("bot_message", ""), "events": list(EVENT_KINDS), "await_ready": True})
+    ev = parse_event(raw)
+    upd = {"event": ev, "event_kind": ev["kind"]}
+    if ev["kind"] == "voice":
+        upd["reply_text"] = str(ev.get("text", "")).strip()
+    return upd
+
+def il_check_ready(state: InterviewLoopState) -> dict:
+    """Реплика до старта: засчитываем только явную готовность; иначе снова спрашиваем."""
+    text = state.get("reply_text", "")
+    if is_ready_to_start(text):
+        return {"candidate_ready": True}
+    return {"candidate_ready": False}
+
+def route_ready_event(state: InterviewLoopState) -> str:
+    return {"voice": "check_ready", "hr_intervention": "hr_pause", "disconnect": "mark_incomplete",
+            "time_limit": "time_limit", "candidate_done": "candidate_done"}.get(state.get("event_kind"), "ask_ready")
+
+def route_after_ready(state: InterviewLoopState) -> str:
+    return "check_topics" if state.get("candidate_ready") else "ask_ready"
 
 def topics_passed(state: InterviewLoopState) -> bool:
     topics = state.get("topics") or DEFAULT_TOPICS
@@ -2066,7 +2115,8 @@ def build_interview_graph(answer_candidate_graph, checkpointer=None):
     P = "interview:"
     g = StateGraph(InterviewLoopState)
     nodes = {
-        "start_recording": il_start_recording, "check_topics": lambda s: {},
+        "start_recording": il_start_recording, "ask_ready": il_ask_ready, "wait_ready_event": il_wait_ready_event,
+        "check_ready": il_check_ready, "check_topics": lambda s: {},
         "pick_next_question": il_pick_next_question, "voice_question": il_voice_question,
         "offer_candidate_questions": il_offer_candidate_questions, "mark_repeat_not_done": il_mark_repeat_not_done,
         "wait_event": il_wait_event, "receive_voice": il_receive_voice, "recognize_speech": il_recognize_speech,
@@ -2084,7 +2134,13 @@ def build_interview_graph(answer_candidate_graph, checkpointer=None):
     g.add_node("answer_candidate", answer_candidate_graph)
 
     g.add_edge(START, "start_recording")
-    g.add_edge("start_recording", "check_topics")
+    g.add_edge("start_recording", "ask_ready")
+    g.add_edge("ask_ready", "wait_ready_event")
+    g.add_conditional_edges("wait_ready_event", route_ready_event,
+                            {"check_ready": "check_ready", "hr_pause": "hr_pause", "mark_incomplete": "mark_incomplete",
+                             "time_limit": "time_limit", "candidate_done": "candidate_done", "ask_ready": "ask_ready"})
+    g.add_conditional_edges("check_ready", route_after_ready,
+                            {"check_topics": "check_topics", "ask_ready": "ask_ready"})
     g.add_conditional_edges("check_topics", route_topics,
                             {"pick_next_question": "pick_next_question",
                              "offer_candidate_questions": "offer_candidate_questions"})

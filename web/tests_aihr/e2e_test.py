@@ -2,6 +2,7 @@
 Candidate speech is real Russian audio: answers are synthesised with Silero (male voice 'aidar', different from the bot),
 encoded to webm/opus like the browser MediaRecorder, and uploaded to the same endpoint the candidate page uses."""
 import json, os, re, subprocess, sys, time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import httpx
 
@@ -12,6 +13,16 @@ BASE = "http://127.0.0.1:8000"
 STAFF_PASSWORD = os.environ.get("AIHR_TEST_PASSWORD", "23082003")   # demo staff password (server keeps only its SHA-256)
 OUT = Path("/data/e2e"); OUT.mkdir(parents=True, exist_ok=True)
 REPORT = {"checks": [], "turns": [], "wer": []}
+EKB = timezone(timedelta(hours=5))
+
+
+def ekb_slot(mins_ahead: int = 2) -> str:
+    """Ближайший слот Екб — не далёкое будущее: собес нельзя начинать до назначенного времени."""
+    t = datetime.now(EKB) + timedelta(minutes=max(1, mins_ahead))
+    t = t.replace(second=0, microsecond=0)
+    if t <= datetime.now(EKB):
+        t += timedelta(minutes=1)
+    return t.strftime("%Y-%m-%d %H:%M")
 
 
 def check(name, ok, detail=""):
@@ -53,7 +64,12 @@ def wer(ref, hyp):
 def wait(c, sid, pred, timeout=600, label=""):
     t0 = time.time()
     while time.time() - t0 < timeout:
-        d = c.get(f"/api/app/sessions/{sid}").json()
+        try:
+            d = c.get(f"/api/app/sessions/{sid}").json()
+        except (httpx.TransportError, httpx.ReadError, json.JSONDecodeError) as exc:
+            print(f"wait[{label}] transient: {exc}", flush=True)
+            time.sleep(2)
+            continue
         if not d["card"]["busy"] and pred(d):
             return d
         if d["card"].get("error") and not d["card"]["busy"]:
@@ -66,7 +82,12 @@ def cand_wait_bot(cc, token, after_id, timeout=300):
     """Wait until the graph waits again and the newest AI-HR message has its TTS audio."""
     t0 = time.time(); t_first = None   # NFR-001: the candidate hears the reply when its first audio is ready
     while time.time() - t0 < timeout:
-        st = cc.get(f"/api/app/c/{token}").json()
+        try:
+            st = cc.get(f"/api/app/c/{token}").json()
+        except (httpx.TransportError, httpx.ReadError, json.JSONDecodeError) as exc:
+            print(f"cand_wait transient: {exc}", flush=True)
+            time.sleep(1)
+            continue
         bots = [m for m in st["messages"] if m["speaker"] == "AI-HR" and m["id"] > after_id]
         if t_first is None and any(m["tts"] == "ready" for m in bots):
             t_first = time.time()
@@ -111,14 +132,33 @@ def main():
         r = hr.post("/api/app/resumes", files={"file": (name, data)}).json()
         check(f"FR-001 резюме: {label} → {'принято' if exp else 'отказ'}", r["ok"] == exp, r["reason"])
 
-    # ---------------- main session
-    body = {"vacancy_id": "uchet-1c", "email": "candidate@example.com", "corpus_id": 3051, "interview_datetime": "2026-12-18 11:00",
+    # ---------------- main session (слот — через ~2 мин Екб; до времени вопросы не стартуют)
+    slot = ekb_slot(2)
+    body = {"vacancy_id": "uchet-1c", "email": "candidate@example.com", "candidate_name": "Тестов Тест Тестович",
+            "corpus_id": 3051, "interview_datetime": slot,
             "timezone": "Asia/Yekaterinburg (UTC+5)", "key_questions": ["Какие задачи в 1С вы выполняли самостоятельно, без помощи коллег?"],
             "hr_rules": "Спрашивать о конкретных задачах и результатах.", "time_limit_min": 30,
             "video_mode": "browser"}   # аудио загружается напрямую; настоящий Телемост проверяет telemost_bot/guest_test.py
     t0 = time.time()
-    r = hr.post("/api/app/sessions", json=body).json(); sid = r["session_id"]; token = r["candidate_link"].split("/")[-1]
-    REPORT["session"] = sid; REPORT["token"] = token
+    r = hr.post("/api/app/sessions", json=body)
+    try:
+        payload = r.json()
+    except Exception:
+        payload = {"raw": r.text}
+    if r.status_code == 409:
+        slot = ekb_slot(45)
+        body = {**body, "interview_datetime": slot}
+        r = hr.post("/api/app/sessions", json=body)
+        try:
+            payload = r.json()
+        except Exception:
+            payload = {"raw": r.text}
+    check("Создание сессии (ФИО обязательно)", r.status_code == 200 and "session_id" in payload, payload)
+    if r.status_code != 200 or "session_id" not in payload:
+        (OUT / "e2e_report.json").write_text(json.dumps(REPORT, ensure_ascii=False, indent=1), encoding="utf-8")
+        raise SystemExit(1)
+    sid = payload["session_id"]; token = payload["candidate_link"].split("/")[-1]
+    REPORT["session"] = sid; REPORT["token"] = token; REPORT["slot"] = slot
     d = wait(hr, sid, lambda d: d["waiting"].get("kind") == "arrival", 900, "arrival")
     sc = d["prep"]["scenario_saved"]
     check("Подготовка: сценарий сохранён, ключевой вопрос HR включён (FR-003)", any(q.get("source") == "HR" for q in sc), f"{len(sc)} вопросов за {time.time()-t0:.0f} с")
@@ -126,8 +166,21 @@ def main():
     check("Приглашение: вакансия, дата, часовой пояс, уведомление об AI и записи (4.3.1)",
           all(d["invitation"].get(k) for k in ("vacancy", "datetime", "timezone", "notice", "meeting_link")))
     REPORT["scenario"] = sc
-    r = hr.post(f"/api/app/sessions/{sid}/control", json={"action": "reschedule", "datetime": "2026-12-18 15:00"}).json()
-    check("FR-004 перенос времени → обновлённое приглашение", r["invitation"]["datetime"] == "2026-12-18 15:00")
+    slot2 = None
+    r = {}
+    for ahead in (5, 50, 95, 140):
+        cand = ekb_slot(ahead)
+        resp = hr.post(f"/api/app/sessions/{sid}/control", json={"action": "reschedule", "datetime": cand})
+        try:
+            r = resp.json()
+        except Exception:
+            r = {"raw": resp.text}
+        if resp.status_code == 200 and r.get("invitation", {}).get("datetime") == cand:
+            slot2 = cand
+            break
+    check("FR-004 перенос времени → обновлённое приглашение", bool(slot2), r)
+    if slot2:
+        slot = slot2
 
     cc = client()
     st = cc.get(f"/api/app/c/{token}").json()
@@ -157,9 +210,37 @@ def main():
     check("Сотрудник (HR) не может нажать согласие за кандидата (FR-025)", hr.post(f"/api/app/c/{token}/consent", json={"agree": True}).status_code == 403)
     last_id = max([m["id"] for m in st["messages"]] or [0])
     cc.post(f"/api/app/c/{token}/consent", json={"agree": True}).raise_for_status()
-    st, bots, _ = cand_wait_bot(cc, token, last_id, 600)
+    st = None
+    for _ in range(90):
+        st = cc.get(f"/api/app/c/{token}").json()
+        if not st.get("busy") and st.get("waiting") in ("slot_wait", "ready", "answer", "bot_wait"):
+            break
+        time.sleep(1)
     d = hr.get(f"/api/app/sessions/{sid}").json()
-    check("Согласие сохранено отдельно: версия, время, событие кнопки (FR-025)", d["consents"] and d["consents"][0]["agreed"] == 1 and d["consent_record"], d["consents"][:1])
+    # consent_record в графе появляется после выхода из slot_wait; в БД consents запись уже есть
+    check("Согласие сохранено отдельно: версия, время, событие кнопки (FR-025)",
+          bool(d.get("consents")) and d["consents"][0]["agreed"] == 1
+          and bool(d.get("consent_record") or d["consents"][0].get("clicked_at")),
+          d.get("consents", [])[:1])
+    if st and st.get("waiting") == "slot_wait":
+        check("До назначенного времени вопросы не стартуют (slot_wait)", True, st.get("slot_starts_at"))
+        early, _ = say_audio("Готов начать.", "early_ready")
+        er = cc.post(f"/api/app/c/{token}/audio", files={"file": ("a.webm", early.read_bytes())})
+        check("Голос до слота → 409", er.status_code == 409, er.text[:120])
+        # ждём slot_open (планировщик ~20 с) + ready
+        for _ in range(240):
+            st = cc.get(f"/api/app/c/{token}").json()
+            if not st.get("busy") and st.get("waiting") in ("ready", "answer"):
+                break
+            time.sleep(1)
+        check("После наступления времени слот открыт", st.get("waiting") in ("ready", "answer"), st.get("waiting"))
+    # AI-HR не задаёт вопросы сценария, пока кандидат явно не скажет, что готов (попыток без лимита)
+    if st["waiting"] == "ready":
+        last_id = max([m["id"] for m in st["messages"]] or [last_id])
+        w_ready, _ = say_audio("Да, я готов начать собеседование.", "ready_start")
+        cc.post(f"/api/app/c/{token}/audio", files={"file": ("a.webm", w_ready.read_bytes())}).raise_for_status()
+        st, bots, _ = cand_wait_bot(cc, token, last_id, 600)
+    check("После согласия AI-HR ждёт готовности, затем задаёт вопросы", st["waiting"] == "answer", st.get("waiting"))
 
     asked_mid, asked_clar, low_conf, intervened, edited, own = False, False, 0, False, False, 0
     n_main, turn, cur_topic, return_to_topic = 0, 0, "опыт", False
@@ -223,6 +304,13 @@ def main():
             check(f"шаг {turn}: ASR принял аудио", False, r.text[:200]); break
         e, n = wer(ref, res["text"]); REPORT["wer"].append((e, n))
         st, bots, t_ready = cand_wait_bot(cc, token, last_id, 400)
+        # T-35: после ответа AI-HR просит подтверждение «верно поняла?» — отвечаем «да»
+        if bots and any(re.search(r"верно вас поняла|верно\?", b["text"], re.I) for b in bots):
+            last_id = max(m["id"] for m in st["messages"])
+            cwebm, _ = say_audio("Да, верно.", f"confirm_{turn:02d}")
+            cc.post(f"/api/app/c/{token}/audio", files={"file": ("c.webm", cwebm.read_bytes())}).raise_for_status()
+            st, bots, t_ready = cand_wait_bot(cc, token, last_id, 400)
+            kind = kind + "+confirm"
         REPORT["turns"].append({"turn": turn, "kind": kind, "bot_before": text, "candidate_said": reply, "asr": res["text"],
                                 "confidence": res["confidence"], "asr_s": res.get("asr_seconds"), "wer": round(e / max(n, 1), 3),
                                 "latency_to_reply_audio_s": round(t_ready - t_send, 1), "bot_after": [b["text"] for b in bots]})

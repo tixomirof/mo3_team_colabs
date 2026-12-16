@@ -1,6 +1,6 @@
 let ME=null, VIEW='sessions', CUR=null, VACS=[], SETTINGS=null, PICK=null, UPLOAD=null, timer=null, repTab=null, editing=null;
 const can=p=>ME&&ME.perms.includes(p);
-const STATUS_CLASS=s=>/Прошёл|Завершена|получено/.test(s||'')?'ok':/Не прошёл|Отказ|не принято|не пришёл|Ошибка|не создана|Обрыв/.test(s||'')?'bad':/ожида|Ожида|Пауза|Идёт|Подготовка|Приглашение/.test(s||'')?'wait':'';
+const STATUS_CLASS=s=>/Прошёл|Завершена|получено/.test(s||'')?'ok':/Не прошёл|Отказ|не принято|не пришёл|не явил|отмен|Ошибка|не создана|Обрыв/.test(s||'')?'bad':/ожида|Ожида|Пауза|Идёт|Подготовка|Приглашение|запланир|Запланир/.test(s||'')?'wait':'';
 
 // Poll-safe rendering: touch the DOM only when the HTML really changed; keep open <details>, typed values, inner scroll and
 // page scroll; never re-render while the user is typing in / choosing from a field inside the block.
@@ -42,7 +42,10 @@ async function loginView(){const us=await api('/api/app/users');
 
 // ------------------------------------------------------------------ sessions list + detail
 async function sessionsView(){const m=document.getElementById('main');m.classList.add('wide');
-  m.innerHTML='<div class="card"><h2>Собеседования</h2><div id="slist" class="muted slist">Загрузка…</div></div>'+
+  m.innerHTML='<div class="card"><h2>Собеседования</h2><div class="tabs sfilt" id="sfilt">'+
+    '<button type="button" data-f="all" class="active">Все</button>'+
+    '<button type="button" data-f="decision">Ожидающие решения</button></div>'+
+    '<div id="slist" class="muted slist">Загрузка…</div></div>'+
     '<div class="smodal" id="smodal" role="dialog" aria-modal="true"><div class="smbox"><button class="smx" type="button" aria-label="Закрыть">×</button><div id="detail"></div></div></div>';
   const sm=document.getElementById('smodal');
   const closeSM=()=>{sm.classList.remove('open');CUR=null;editing=null;document.getElementById('detail').innerHTML='';if(location.hash)history.replaceState(null,'',location.pathname+location.search);document.querySelectorAll('#slist tr.sel').forEach(r=>r.classList.remove('sel'));};
@@ -53,7 +56,9 @@ async function sessionsView(){const m=document.getElementById('main');m.classLis
   // сортировка списка: по умолчанию — дата собеседования по возрастанию (ближайшие сверху); без даты — всегда в конце
   const SCOLS=[['id','ID собеседования'],['cand','Кандидат'],['vac','Вакансия'],['date','Дата и время собеседования'],['status','Статус']];
   let SORT={k:'date',d:1};try{const v=JSON.parse(localStorage.getItem('aihr_sessions_sort')||'null');if(v&&SCOLS.some(c=>c[0]===v.k)&&(v.d===1||v.d===-1))SORT=v;}catch(e){}
+  let FILT='all';try{const f=localStorage.getItem('aihr_sessions_filt');if(f==='all'||f==='decision')FILT=f;}catch(e){}
   const skey={id:s=>s.id||'',cand:s=>(s.candidate||'').toLowerCase(),vac:s=>(s.vacancy||'').toLowerCase(),date:s=>(typeof s.scheduled_ts==='number'?s.scheduled_ts:null),status:s=>(s.status||'').toLowerCase()};
+  const isAwaitDec=s=>!!(s.awaits_decision||s.waiting==='decision'||/ожидает решения/i.test(s.status||''));
   const sortSS=list=>{const f=skey[SORT.k]||skey.date;return list.slice().sort((a,b)=>{const x=f(a),y=f(b);const ex=(x===null||x===''),ey=(y===null||y==='');
     if(ex!==ey)return ex?1:-1;let c=0;if(!ex)c=(typeof x==='number'?x-y:String(x).localeCompare(String(y),'ru'))*SORT.d;
     if(!c&&SORT.k!=='date'){const da=skey.date(a),db=skey.date(b);if(da!==db)c=da===null?1:db===null?-1:da-db;}
@@ -62,11 +67,25 @@ async function sessionsView(){const m=document.getElementById('main');m.classLis
   const slistEl=document.getElementById('slist');
   if(slistEl&&!slistEl.__sortWired){slistEl.__sortWired=1;slistEl.addEventListener('click',e=>{const th=e.target.closest('th[data-k]');if(!th)return;const k=th.dataset.k;
     SORT=SORT.k===k?{k,d:-SORT.d}:{k,d:1};try{localStorage.setItem('aihr_sessions_sort',JSON.stringify(SORT));}catch(_){}if(lastSS)render(lastSS);});}
+  const filtEl=document.getElementById('sfilt');
+  const syncFilt=()=>{filtEl.querySelectorAll('button').forEach(b=>b.classList.toggle('active',b.dataset.f===FILT));};
+  syncFilt();
+  filtEl.querySelectorAll('button').forEach(b=>b.onclick=()=>{FILT=b.dataset.f;try{localStorage.setItem('aihr_sessions_filt',FILT);}catch(_){}syncFilt();if(lastSS)render(lastSS);});
   const load=async()=>{try{const ss=await api('/api/app/sessions');lastSS=ss;render(ss);
     if(CUR&&!editing)detail();}catch(e){toast(e.message);}};
   const render=ss=>{
     const crFmt=v=>v?v.slice(8,10)+'.'+v.slice(5,7)+'.'+v.slice(0,4)+' '+v.slice(11,16):'';
-    const slh=ss.length?'<table class="stbl"><thead><tr>'+SCOLS.map(([k,t])=>'<th class="sortable'+(SORT.k===k?' sorted':'')+'" data-k="'+k+'" title="Сортировать">'+t+' <span class="sarr">'+(SORT.k===k?(SORT.d>0?'▲':'▼'):'↕')+'</span></th>').join('')+'</tr></thead><tbody>'+sortSS(ss).map(s=>'<tr data-id="'+s.id+'" class="'+(CUR===s.id?'sel':'')+'"><td class="sid">'+esc(s.id)+'</td><td>'+esc(s.candidate)+'<div class="small muted">создано '+esc(crFmt(s.created_at))+'</div></td><td>'+esc(s.vacancy)+'</td><td class="sdt">'+esc(s.scheduled||'-')+'</td><td><span class="chip '+STATUS_CLASS(s.status)+'">'+esc(s.status)+'</span>'+(s.busy?' <span class="spinner"></span>':'')+'</td></tr>').join('')+'</tbody></table>':'<p>Пока нет собеседований.'+(can('launch')?' Создайте первое во вкладке «Новое собеседование».':' Сессии появятся, когда будут готовы отчёты.')+'</p>';
+    const nDec=(ss||[]).filter(isAwaitDec).length;
+    const decBtn=filtEl.querySelector('[data-f="decision"]');
+    if(decBtn)decBtn.textContent='Ожидающие решения'+(nDec?' ('+nDec+')':'');
+    const view=FILT==='decision'?(ss||[]).filter(isAwaitDec):(ss||[]);
+    const empty=FILT==='decision'
+      ?'<p>Нет собеседований, ожидающих решения.</p>'
+      :'<p>Пока нет собеседований.'+(can('launch')?' Создайте первое во вкладке «Новое собеседование».':' Сессии появятся, когда будут готовы отчёты.')+'</p>';
+    // «● идёт» только по флагу сервера: бот во встрече или перезаходит (не waiting=ready на будущее)
+    const liveMark=s=>can('control')&&s.is_live?' <span class="live" title="Бот AI-HR во встрече или переподключается">● идёт</span>':'';
+    const lastLine=s=>(can('control')&&s.last_line?'<div class="small muted" style="max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(s.last_line)+'</div>':'');
+    const slh=view.length?'<table class="stbl"><thead><tr>'+SCOLS.map(([k,t])=>'<th class="sortable'+(SORT.k===k?' sorted':'')+'" data-k="'+k+'" title="Сортировать">'+t+' <span class="sarr">'+(SORT.k===k?(SORT.d>0?'▲':'▼'):'↕')+'</span></th>').join('')+'</tr></thead><tbody>'+sortSS(view).map(s=>'<tr data-id="'+s.id+'" class="'+(CUR===s.id?'sel':'')+'"><td class="sid">'+esc(s.id)+'</td><td>'+esc(s.candidate)+'<div class="small muted">создано '+esc(crFmt(s.created_at))+'</div>'+lastLine(s)+'</td><td>'+esc(s.vacancy)+'</td><td class="sdt">'+esc(s.scheduled||'-')+'</td><td><span class="chip '+STATUS_CLASS(s.status)+'">'+esc(s.status)+'</span>'+liveMark(s)+(s.busy?' <span class="spinner"></span>':'')+'</td></tr>').join('')+'</tbody></table>':empty;
     if(patchHTML(document.getElementById('slist'),slh,'slist'))document.querySelectorAll('#slist tr[data-id]').forEach(tr=>tr.onclick=()=>openSM(tr.dataset.id));};
   await load();timer=setInterval(load,4000);}
 
@@ -96,23 +115,27 @@ async function detail(){const box=document.getElementById('detail');if(!box||!CU
     if(tech()&&p.validation_log&&p.validation_log.length)h+='<details><summary class="small">Журнал валидации вопросов ('+p.validation_log.length+')</summary>'+p.validation_log.map(v=>'<div class="small">'+v.n+'. '+esc(v.question)+' — '+v.score+' '+(v.valid?'✓':'✗ '+esc(v.issues.join('; ')))+'</div>').join('')+'</details>';
     h+='</div>';}
   if(d.invitation){const i=d.invitation;h+='<div class="card"><h2>'+T(2,'Приглашение и согласие','InvitationAndConsentSubgraph')+'</h2>'+kv(i,[['to','Кому'],['vacancy','Вакансия'],['datetime','Дата и время'],['timezone','Часовой пояс'],['meeting_link','Видеозвонок'],['consent_form','Согласие'],['notice','Уведомление'],['delivery','Доставка'],['updated','Обновлено']]);
-    if(can('launch')&&['arrival','consent'].includes(w.kind))h+='<div class="row" style="margin-top:10px;align-items:flex-end"><div><label for="rsd">Новая дата</label><input id="rsd" class="pk-field" style="max-width:150px" value="'+esc(AIHRPick.isoToRu((d.task||{}).interview_datetime))+'"></div><div><label for="rst">Новое время</label><input id="rst" class="pk-field pk-clock" style="max-width:110px" value="'+esc(((d.task||{}).interview_datetime||'').slice(11,16))+'"></div><button class="btn ghost" id="bresch">Перенести время</button>'+(w.kind==='arrival'?'<button class="btn r" id="bnoshow">Кандидат не пришёл / нет отклика</button>':'')+'</div>';
+    const preStart=['arrival','consent','slot_wait','bot_wait','ready'].includes(w.kind);
+    if(can('launch')&&preStart)h+='<div class="row" style="margin-top:10px;align-items:flex-end"><div><label for="rsd">Новая дата</label><input id="rsd" class="pk-field" style="max-width:150px" value="'+esc(AIHRPick.isoToRu((d.task||{}).interview_datetime))+'"></div><div><label for="rst">Новое время</label><input id="rst" class="pk-field pk-clock" style="max-width:110px" value="'+esc(((d.task||{}).interview_datetime||'').slice(11,16))+'"></div><button class="btn ghost" id="bresch">Перенести время</button><button class="btn r" id="bcancel">Отменить собеседование</button>'+(w.kind==='arrival'||w.kind==='consent'||w.kind==='slot_wait'||w.kind==='bot_wait'||w.kind==='ready'?'<button class="btn r" id="bnoshow">Кандидат не явился</button>':'')+'</div>';
     if(d.room&&d.room.mode){const R=d.room,B=R.bot||{};h+='<div class="note"><b>Видеосвязь:</b> '+(R.mode==='telemost'?'Яндекс Телемост · <a target="_blank" href="'+esc(R.join_url)+'">'+esc(R.join_url)+'</a>'+(R.bot_phase?' · <b>'+esc(R.bot_phase)+'</b>':'')+(B.status?' · бот AI-HR: '+esc(B.status):''):'резервная голосовая комната в браузере'+(R.fallback?' (Телемост был недоступен'+(tech()&&R.error?': '+esc(R.error):'')+')':''))+(tech()&&B.turns&&B.turns.length?'<div class="small muted">Задержка ответа бота, с: '+B.turns.map(t=>t.latency_s).join(', ')+'</div>':'')+'</div>';}
     h+=schedHTML(d.schedule);
     if(d.consents&&d.consents.length)h+='<h3>Записи согласия (FR-025)</h3>'+d.consents.map(x=>'<div class="small">'+(x.agreed?'✓ согласие':'✗ отказ')+' · '+esc(x.clicked_at)+' · '+esc(x.text_version)+' · '+esc(x.event)+' · '+esc(x.actor)+(x.test_only?' (тест)':'')+'</div>').join('');
     h+='</div>';}
-  if(d.live&&(d.live.interview_started||['answer','hr_control','reconnect'].includes(w.kind))){const L=d.live;const el=L.interview_started?Math.round((Date.now()/1000-L.interview_started)/60):0;
-    h+='<div class="card"><h2>'+T(3,'Собеседование — контроль','InterviewSubgraph')+'</h2><div class="grid g3"><div><div class="muted small">Текущий вопрос</div>'+esc((L.current_question||{}).question||'—')+'</div><div><div class="muted small">Пройденные темы</div>'+esc((L.covered_topics||[]).join(', ')||'—')+' / '+esc((L.topics||[]).join(', '))+'</div><div><div class="muted small">Время</div>'+el+' из '+esc(L.time_limit_min)+' мин'+(L.end_reason?'<br>завершено: '+esc(L.end_reason):'')+'</div></div>';
-    if(can('control')){h+='<div class="row" style="margin-top:12px"><button class="btn r" id="bint" '+(w.kind==='answer'&&!c.busy?'':'disabled')+'>Вмешаться (AI-HR замолкает)</button><button class="btn g" id="bret" '+(w.kind==='hr_control'&&!c.busy?'':'disabled')+'>Продолжить с AI-HR</button><button class="btn ghost" id="bend" '+(['answer','hr_control'].includes(w.kind)&&!c.busy?'':'disabled')+'>Завершить звонок</button></div>';
+  if(d.live&&(d.live.interview_started||['answer','ready','hr_control','reconnect'].includes(w.kind))){const L=d.live;const el=L.interview_started?Math.round((Date.now()/1000-L.interview_started)/60):0;
+    h+='<div class="card"><h2>'+T(3,'Собеседование — контроль','InterviewSubgraph')+'</h2><div class="grid g3"><div><div class="muted small">Текущий вопрос</div>'+esc(w.kind==='ready'?'(ожидается «готов начать»)':((L.current_question||{}).question||'—'))+'</div><div><div class="muted small">Пройденные темы</div>'+esc((L.covered_topics||[]).join(', ')||'—')+' / '+esc((L.topics||[]).join(', '))+'</div><div><div class="muted small">Время</div>'+el+' из '+esc(L.time_limit_min)+' мин'+(L.end_reason?'<br>завершено: '+esc(L.end_reason):'')+'</div></div>';
+    if(can('control')){h+='<div class="row" style="margin-top:12px"><button class="btn r" id="bint" '+((w.kind==='answer'||w.kind==='ready')&&!c.busy?'':'disabled')+'>Вмешаться (AI-HR замолкает)</button><button class="btn g" id="bret" '+(w.kind==='hr_control'&&!c.busy?'':'disabled')+'>Продолжить с AI-HR</button><button class="btn ghost" id="bend" '+(['answer','ready','hr_control'].includes(w.kind)&&!c.busy?'':'disabled')+'>Завершить звонок</button></div>';
       h+='<h3>Правка сценария во время собеседования (FR-021: применяется после текущего ответа)</h3><div class="row"><input id="en" type="number" min="1" style="max-width:80px" placeholder="№"><input id="eq" style="flex:1" placeholder="Новый текст вопроса"><button class="btn o" id="bedit">Сохранить правку</button></div>';
       if(L.pending_edits&&L.pending_edits.length)h+='<div class="small muted">Ожидают применения: '+L.pending_edits.map(e=>'№'+e.n+' «'+esc(e.question)+'»').join('; ')+'</div>';}
     h+='</div>';}
-  if(d.messages){h+='<div class="card"><h2>Диалог и транскрипция</h2><div class="log">'+(d.messages.length?d.messages.map(m=>'<div class="msg '+(m.speaker==='AI-HR'?'ai':m.speaker==='кандидат'?'c':'s')+'"><div class="small muted">'+fmtTime(m.ts)+' · '+esc(m.speaker)+(tech()&&m.meta.confidence!=null?' · уверенность ASR '+m.meta.confidence:'')+(tech()&&m.meta.asr_seconds!=null?' · ASR '+m.meta.asr_seconds+' с':'')+'</div>'+esc(m.text)+'</div>').join(''):'<span class="muted">Реплик пока нет</span>')+'</div>';
+  if(d.messages||can('control')){const live=!!(d.live&&(d.live.interview_started||['answer','ready','hr_control','reconnect'].includes(w.kind)));
+    h+='<div class="card"><h2>'+(live&&can('control')?'● Живая транскрипция':'Диалог и транскрипция')+'</h2><div class="log" id="livelog">'+(d.messages&&d.messages.length?d.messages.map(m=>'<div class="msg '+(m.speaker==='AI-HR'?'ai':m.speaker==='кандидат'?'c':'s')+'"><div class="small muted">'+fmtTime(m.ts)+' · '+esc(m.speaker)+(m.meta&&m.meta.channel==='chat'?' · чат':'')+(tech()&&m.meta&&m.meta.confidence!=null?' · уверенность ASR '+m.meta.confidence:'')+(tech()&&m.meta&&m.meta.asr_seconds!=null?' · ASR '+m.meta.asr_seconds+' с':'')+'</div>'+esc(m.text)+'</div>').join(''):'<span class="muted">Реплик пока нет</span>')+'</div>';
+    if(live&&can('control'))h+='<div class="row" style="margin-top:8px"><button class="btn r" id="bint2" '+((w.kind==='answer'||w.kind==='ready')&&!c.busy?'':'disabled')+'>Вмешаться</button><button class="btn g" id="bret2" '+(w.kind==='hr_control'&&!c.busy?'':'disabled')+'>Продолжить</button><button class="btn ghost" id="bend2" '+(['answer','ready','hr_control'].includes(w.kind)&&!c.busy?'':'disabled')+'>Завершить</button></div>';
     const f=d.files||{};const fl=Object.entries(f);h+='<div class="row" style="margin-top:10px">'+(fl.length?fl.map(([k,u])=>'<a class="btn ghost" href="'+u+'">'+esc(k.replace('transcript_','транскрипция .').replace('interview.','запись .'))+'</a>').join(''):'<span class="small muted">Файлы транскрипции (SRT/WebVTT/JSON/TXT) и записи (M4A, MP4) появятся после завершения звонка.</span>')+'</div></div>';}
-  if(w.kind==='decision'||d.decision_status||d.manager_decision){h+='<div class="card"><h2>'+T(4,'Решение','CompletionAndReportsSubgraph → manager_decision')+'</h2>';
+  const needDec=!!(w.kind==='decision'||c.awaits_decision||/ожидает решения/i.test(d.decision_status||'')||/ожидает решения/i.test(c.status||''));
+  if(needDec||d.decision_status||d.manager_decision){h+='<div class="card"><h2>'+T(4,'Решение','CompletionAndReportsSubgraph → manager_decision')+'</h2>';
     if(d.decision_status)h+='<p>Статус: <span class="chip '+STATUS_CLASS(d.decision_status)+'">'+esc(d.decision_status)+'</span></p>';
     if(d.manager_decision)h+='<p class="small muted">'+esc(d.manager_decision.by)+' · '+esc(fmtDT(d.manager_decision.at))+' · «'+esc(d.manager_decision.reply)+'» '+esc(d.manager_decision.comment)+'</p>';
-    if(w.kind==='decision'&&can('decision'))h+='<div class="note">AI-HR не даёт рекомендаций о найме (FR-015, FR-019). Решение принимает человек.</div><textarea id="dcom" placeholder="Комментарий к решению"></textarea><div class="row" style="margin-top:8px"><button class="btn g" data-dec="да">Прошёл первичное собеседование</button><button class="btn r" data-dec="нет">Не прошёл</button><button class="btn ghost" data-dec="без решения">Без решения</button></div>';
+    if(needDec&&can('decision')){h+='<div class="note">AI-HR не даёт рекомендаций о найме (FR-015, FR-019). Решение принимает человек.'+(d.manager_decision&&/без решения/i.test(d.manager_decision.reply||'')?' Можно зафиксировать «да» или «нет» поверх «без решения».':'')+'</div><textarea id="dcom" placeholder="Комментарий к решению"></textarea><div class="row" style="margin-top:8px"><button class="btn g" data-dec="да">Прошёл первичное собеседование</button><button class="btn r" data-dec="нет">Не прошёл</button><button class="btn ghost" data-dec="без решения">Без решения</button></div>';}
     h+='</div>';}
   if(d.reports&&d.reports.length)h+=reportsBlock(d);
   if(d.scores&&Object.keys(d.scores).length&&!(d.reports||[]).length)h+='';
@@ -175,10 +198,15 @@ function bindDetail(d){const $=id=>document.getElementById(id);const act=async(b
   if($('rsd')&&!$('rsd').dataset.pk){$('rsd').dataset.pk=1;AIHRPick.attachDate($('rsd'));AIHRPick.attachTime($('rst'));}
   if($('bresch'))$('bresch').onclick=async()=>{const DT=AIHRPick.combine($('rsd'),$('rst'));let el=$('rserr');if(!el){el=document.createElement('div');el.id='rserr';el.className='small ferr';$('bresch').insertAdjacentElement('afterend',el);}el.textContent='';$('rsd').classList.remove('invalid');$('rst').classList.remove('invalid');if(DT.error){el.textContent=DT.error;return toast(DT.error);}try{await api('/api/app/sessions/'+CUR+'/control',{json:{action:'reschedule',datetime:DT.value}});toast('Время перенесено: напоминания и вход бота пересчитаны, кандидату отправлено обновлённое приглашение');detail();}catch(e){el.textContent=e.message;$('rsd').classList.add('invalid');$('rst').classList.add('invalid');toast(e.message,7000);}};
   if($('bretry'))$('bretry').onclick=()=>act({action:'retry'},'Шаг запущен повторно — продолжаем с сохранённого места');
-  if($('bnoshow'))$('bnoshow').onclick=()=>act({action:'no_show'},'Отмечено: кандидат не пришёл');
+  if($('bcancel'))$('bcancel').onclick=()=>{if(!confirm('Вы действительно хотите отменить собеседование?'))return;act({action:'cancel'},'Собеседование отменено, кандидату отправлено уведомление');};
+  if($('bnoshow'))$('bnoshow').onclick=()=>act({action:'no_show'},'Отмечено: кандидат не явился');
   if($('bint'))$('bint').onclick=()=>act({action:'intervene'},'AI-HR замолчал, разговор ведёт сотрудник');
   if($('bret'))$('bret').onclick=()=>act({action:'resume_ai'},'AI-HR продолжает с сохранённого шага');
   if($('bend'))$('bend').onclick=()=>confirm('Завершить звонок?')&&act({action:'end_call'},'Звонок завершается');
+  if($('bint2'))$('bint2').onclick=()=>act({action:'intervene'},'AI-HR замолчал, разговор ведёт сотрудник');
+  if($('bret2'))$('bret2').onclick=()=>act({action:'resume_ai'},'AI-HR продолжает с сохранённого шага');
+  if($('bend2'))$('bend2').onclick=()=>confirm('Завершить звонок?')&&act({action:'end_call'},'Звонок завершается');
+  const ll=$('livelog');if(ll)ll.scrollTop=ll.scrollHeight;
   if($('bedit'))$('bedit').onclick=()=>act({action:'edit_question',n:+$('en').value,question:$('eq').value},'Правка сохранена, будет применена после ответа');
   document.querySelectorAll('[data-dec]').forEach(b=>b.onclick=async()=>{try{await api('/api/app/sessions/'+CUR+'/decision',{json:{decision:b.dataset.dec,comment:($('dcom')||{}).value||''}});toast('Решение передано в граф');detail();}catch(e){toast(e.message);}});
   document.querySelectorAll('[data-rep]').forEach(b=>b.onclick=()=>{repTab=+b.dataset.rep;detail();});
@@ -193,7 +221,7 @@ async function newView(){VACS=await api('/api/app/vacancies');PICK=null;UPLOAD=n
   m.innerHTML='<div class="grid g2"><div class="card"><h2>1. Кандидат и резюме</h2><div class="tabs"><button class="active" data-src="corpus">Из корпуса (6000 резюме)</button><button data-src="file">Загрузить файл</button></div><div id="srcbox"></div><div id="picked" class="note" style="display:none"></div></div>'+
   '<div class="card"><h2>2. Задание на собеседование</h2><label>Вакансия HireOS</label><select id="vac">'+VACS.map(v=>'<option value="'+v.id+'">'+esc(v.title)+(v.company?' · '+esc(v.company):'')+'</option>').join('')+'</select><div id="vacinfo" class="small muted"></div>'+
   '<details style="margin-top:6px"><summary class="small">+ новая вакансия</summary><input id="nvt" placeholder="Название"><textarea id="nvr" placeholder="Требования (через ;)"></textarea><textarea id="nvd" placeholder="Обязанности"></textarea><button class="btn ghost" id="nvb">Добавить вакансию</button></details>'+
-  '<div class="grid g2"><div><label for="email">Email кандидата <span class="req">*</span></label><input id="email" type="email" required autocomplete="off" placeholder="candidate@mail.ru" value=""><div class="small ferr" id="emailerr"></div></div><div><label>Имя (если нет в резюме)</label><input id="cname" placeholder="из резюме"></div></div>'+
+  '<div class="grid g2"><div><label for="email">Email кандидата <span class="req">*</span></label><input id="email" type="email" required autocomplete="off" placeholder="candidate@mail.ru" value=""><div class="small ferr" id="emailerr"></div></div><div><label for="cname">ФИО кандидата <span class="req">*</span></label><input id="cname" required autocomplete="off" placeholder="Иванов Иван Иванович" value=""><div class="small ferr" id="cnameerr"></div></div></div>'+
   '<div class="grid g4"><div><label for="dtd">Дата <span class="req">*</span></label><input id="dtd" class="pk-field" required placeholder="ДД.ММ.ГГГГ" value=""></div><div><label for="dtt">Время <span class="req">*</span></label><input id="dtt" class="pk-field pk-clock" required placeholder="ЧЧ:ММ" value=""></div><div><label>Часовой пояс</label><input id="tz" value="Asia/Yekaterinburg (UTC+5)"></div><div><label for="lim">Лимит, мин</label><input id="lim" class="pk-field pk-clock" inputmode="numeric" value="30"></div></div><div class="small" id="dterr" style="color:#c0392b;min-height:1.2em"></div>'+
   '<label>Обязательные темы (FR-027: можно убрать или добавить)</label><div id="tops" class="row">'+topics.map(t=>'<label class="row" style="margin:0;color:#111"><input type="checkbox" checked value="'+t+'" style="width:auto"> '+t+'</label>').join('')+'</div><input id="extra" placeholder="Дополнительные темы через ;">'+
   '<label>Ключевые вопросы HR (необязательно, FR-003) — по одному в строке</label><textarea id="kq"></textarea><label>Правила HR-специалиста</label><textarea id="rules">Спрашивать о конкретных задачах и результатах.</textarea>'+
@@ -205,7 +233,7 @@ async function newView(){VACS=await api('/api/app/vacancies');PICK=null;UPLOAD=n
   document.getElementById('nvb').onclick=async()=>{try{const v=await api('/api/app/vacancies',{json:{title:nvt.value,requirements:nvr.value,responsibilities:nvd.value}});toast('Вакансия добавлена');VACS=await api('/api/app/vacancies');newView();}catch(e){toast(e.message);}};
   AIHRPick.attachDate(document.getElementById('dtd'));AIHRPick.attachTime(document.getElementById('dtt'));AIHRPick.attachDuration(document.getElementById('lim'),{min:5,max:180});
   ['dtd','dtt'].forEach(id=>document.getElementById(id).addEventListener('change',()=>{const r=AIHRPick.combine(document.getElementById('dtd'),document.getElementById('dtt'));document.getElementById('dterr').textContent=r.error||'';}));
-  ['email','dtd','dtt'].forEach(id=>{const el=document.getElementById(id);const clr=()=>{el.classList.remove('invalid');if(id==='email')document.getElementById('emailerr').textContent='';};el.addEventListener('input',clr);el.addEventListener('change',clr);});
+  ['email','cname','dtd','dtt'].forEach(id=>{const el=document.getElementById(id);const clr=()=>{el.classList.remove('invalid');if(id==='email')document.getElementById('emailerr').textContent='';if(id==='cname')document.getElementById('cnameerr').textContent='';};el.addEventListener('input',clr);el.addEventListener('change',clr);});
   document.getElementById('go').onclick=launch;corpusBox();}
 async function corpusBox(){const b=document.getElementById('srcbox');
   b.innerHTML='<div class="row"><input id="cq" type="search" placeholder="Слова из резюме: 1С, бухгалтер, склад, аналитик…"><button class="btn" id="cs">Найти</button></div>'+
@@ -265,13 +293,15 @@ async function launch(){const $=id=>document.getElementById(id);
   const mark=(id,bad)=>$(id).classList.toggle('invalid',!!bad);
   const em=$('email').value.trim();const emErr=!em?'Укажите email кандидата':!/^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(em)?'Некорректный email (пример: candidate@mail.ru)':'';
   mark('email',emErr);$('emailerr').textContent=emErr;
+  const fio=$('cname').value.trim();const fioErr=!fio?'Укажите ФИО кандидата':/^кандидат\s*№?\s*\d+\s*$/i.test(fio)?'Укажите настоящее ФИО, а не номер из корпуса':'';
+  mark('cname',fioErr);$('cnameerr').textContent=fioErr;
   const noD=!$('dtd').value.trim(),noT=!$('dtt').value.trim();mark('dtd',noD);mark('dtt',noT);
   let dErr=noD&&noT?'Укажите дату и время собеседования':noD?'Укажите дату собеседования':noT?'Укажите время собеседования':'';
   const DT=dErr?{}:AIHRPick.combine($('dtd'),$('dtt'));if(!dErr&&DT.error){dErr=DT.error;mark('dtd',1);mark('dtt',1);}
   $('dterr').textContent=dErr;
-  if(emErr||dErr){toast(emErr||dErr);return;}
+  if(emErr||fioErr||dErr){toast(emErr||fioErr||dErr);return;}
   const LIM=+$('lim').value;if(!(LIM>=5&&LIM<=180)){toast('Лимит: от 5 до 180 минут');return;}
-  const body={vacancy_id:$('vac').value,email:$('email').value,candidate_name:$('cname').value,interview_datetime:DT.value,timezone:$('tz').value,time_limit_min:LIM,video_mode:($('vmode')||{}).value||'telemost',
+  const body={vacancy_id:$('vac').value,email:$('email').value,candidate_name:fio,interview_datetime:DT.value,timezone:$('tz').value,time_limit_min:LIM,video_mode:($('vmode')||{}).value||'telemost',
     topics,key_questions:$('kq').value.split('\n').filter(s=>s.trim()),hr_rules:$('rules').value,scenario:$('scn').value.split('\n').filter(s=>s.trim())};
   if(PICK!=null)body.corpus_id=PICK;else if(UPLOAD)body.resume_file=UPLOAD;else return toast('Выберите кандидата из корпуса или загрузите пригодное резюме');
   try{const r=await api('/api/app/sessions',{json:body});toast('Подготовка запущена');VIEW='sessions';CUR=r.session_id;renderShell();}catch(e){if(e.status===409||/Время занято|Дата и время/.test(e.message)){mark('dtd',1);mark('dtt',1);$('dterr').textContent=e.message;}toast(e.message,7000);}}

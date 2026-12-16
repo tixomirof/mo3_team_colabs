@@ -18,6 +18,8 @@ from . import voice
 from .store import Store, now_iso, TZ
 
 SR = 16000
+# жёсткий потолок длины микса: иначе битый played_at (после конца интервью) даёт десятки часов → десятки ГБ RAM
+MAX_RECORDING_SEC = 4 * 3600
 
 
 # ---------------------------------------------------------------- resumes (FR-001)
@@ -80,23 +82,46 @@ def _session_dir(data_dir: Path, sid: str) -> Path:
     return d
 
 
+def _session_span_sec(s: dict, t0: float) -> float:
+    """Допустимая длина таймлайна: от старта до конца интервью (+запас), с жёстким потолком."""
+    te = s.get("interview_ended")
+    try:
+        te = float(te) if te is not None else None
+    except (TypeError, ValueError):
+        te = None
+    if te and te > t0:
+        return min(MAX_RECORDING_SEC, max(60.0, te - t0 + 120.0))
+    return float(MAX_RECORDING_SEC)
+
+
 def timeline(store: Store, sid: str) -> list[dict]:
     """Speech segments with real offsets from the start of recording (consent)."""
-    s = store.session(sid)
+    s = store.session(sid) or {}
     t0 = s.get("interview_started")
     msgs = store.q("SELECT * FROM messages WHERE session_id=? AND kind!='system' ORDER BY id", (sid,))
     if not t0:
         t0 = msgs[0]["ts"] if msgs else time.time()
+    t0 = float(t0)
+    span = _session_span_sec(s, t0)
+    te = t0 + span
     rows = []
     for m in msgs:
         meta = json.loads(m.get("meta") or "{}")
         if m["speaker"] == "AI-HR":
-            start = float(meta.get("played_at") or m["ts"]) - t0
+            raw = meta.get("played_at")
+            # played_at после конца интервью (rejoin/пересборка) — игнор, берём ts сообщения
+            try:
+                raw_f = float(raw) if raw is not None else None
+            except (TypeError, ValueError):
+                raw_f = None
+            if raw_f is None or raw_f > te + 1 or raw_f < t0 - 1:
+                raw_f = float(m["ts"])
+            start = raw_f - t0
         else:
             start = float(meta.get("spoken_at") or (m["ts"] - (m.get("duration") or 0))) - t0
         if m["kind"] == "notice" and start < 0:
             start = 0.0 if not rows else rows[-1]["end"]
-        start = max(0.0, start)
+        start = max(0.0, min(float(start), span))
         dur = float(m.get("duration") or max(1.5, len(m["text"]) / 14))
         rows.append({"start": round(start, 2), "end": round(start + dur, 2), "speaker": m["speaker"], "text": m["text"],
                      "audio": m.get("audio") or "", "message_id": m["id"],
@@ -107,6 +132,9 @@ def timeline(store: Store, sid: str) -> list[dict]:
         if b["start"] < a["end"]:
             shift = a["end"] + 0.1 - b["start"]
             b["start"] = round(b["start"] + shift, 2); b["end"] = round(b["end"] + shift, 2)
+        if b["end"] > span + 1:
+            b["end"] = round(span + 1, 2)
+            b["start"] = min(b["start"], b["end"])
     return rows
 
 
@@ -136,6 +164,19 @@ def write_transcripts(store: Store, data_dir: Path, sid: str, values: dict | Non
     return out
 
 
+def recording_ready(data_dir: Path, sid: str) -> bool:
+    """Уже есть готовая запись — финализатор не должен пересобирать при каждом рестарте."""
+    d = data_dir / "sessions" / sid / "recording"
+    for name in ("interview.m4a", "interview.mp4"):
+        p = d / name
+        try:
+            if p.exists() and p.stat().st_size > 1000:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def build_recording(store: Store, data_dir: Path, sid: str) -> dict:
     """Mix AI-HR TTS and candidate utterances at their real offsets -> M4A (AAC) + MP4 (H.264 + AAC)."""
     rows = [r for r in timeline(store, sid) if r["audio"] and Path(r["audio"]).exists()]
@@ -144,7 +185,13 @@ def build_recording(store: Store, data_dir: Path, sid: str) -> dict:
     if not rows:
         return {}
     total = max(r["end"] for r in rows) + 1.0
-    mix = np.zeros(int(total * SR) + SR, dtype=np.float32)
+    if total > MAX_RECORDING_SEC + 60:
+        raise ValueError(f"recording span {total:.0f}s exceeds cap {MAX_RECORDING_SEC}s — refuse mix")
+    n = int(total * SR) + SR
+    # защита от OOM: float32 ≈ 4 байта/сэмпл; >~1.5 ГБ не выделяем
+    if n * 4 > 1_500_000_000:
+        raise ValueError(f"recording buffer too large: {n * 4 / 1e9:.1f} GB")
+    mix = np.zeros(n, dtype=np.float32)
     for r in rows:
         src = Path(r["audio"])
         wav = src if src.suffix == ".wav" and ".16k" in src.name else Path(str(src) + ".mix16k.wav")

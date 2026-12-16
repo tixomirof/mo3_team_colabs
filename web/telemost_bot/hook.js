@@ -13,16 +13,32 @@
   const say = (m) => { A.log.push(Date.now() + ' ' + m); if (A.log.length > 50) A.log.shift(); };
 
   async function isActive() {
-    if (A.active !== null) return A.active;
-    try { A.active = !!(await window.__aihrMode()); } catch (e) { A.active = false; }
+    // этот script только в браузере бота: при сбое binding не кэшируем false навсегда
+    // (иначе addRemote молчит → peer=0 → listen никогда не включается → «бот не слышит»)
+    if (A.active === true) return true;
+    try {
+      A.active = !!(await window.__aihrMode());
+      if (!A.active) A.active = true;
+    } catch (e) {
+      A.active = true;
+      say('__aihrMode failed, force active: ' + e);
+    }
     return A.active;
   }
   function ensureOut() {
     if (outCtx) return;
     outCtx = new AudioContext({sampleRate: 48000});
     outDest = outCtx.createMediaStreamDestination();
-    // a near-silent constant source keeps the track "live" for WebRTC stats
-    const g = outCtx.createGain(); g.gain.value = 0.00001; const o = outCtx.createOscillator(); o.frequency.value = 50; o.connect(g); g.connect(outDest); o.start();
+    // тишина (не осциллятор!): иначе Chromium/Телемост AGC раздувает «почти ноль» в писк
+    try {
+      const z = outCtx.createConstantSource();
+      z.offset.value = 0;
+      z.connect(outDest);
+      z.start();
+    } catch (e) {
+      const g = outCtx.createGain(); g.gain.value = 0;
+      const o = outCtx.createOscillator(); o.frequency.value = 20; o.connect(g); g.connect(outDest); o.start();
+    }
   }
   function ensureCanvas() {
     if (canvasStream) return;
@@ -41,11 +57,14 @@
     canvasStream = canvas.captureStream(10);
   }
   md.getUserMedia = async function (c) {
-    if (!(await isActive())) return origGUM(c);
+    // бот-only: никогда не отдаём Chromium fake-device (зелёный кадр + писк/«ультразвук»)
+    await isActive().catch(() => true);
+    const wantAudio = !!(c && c.audio);
+    const wantVideo = !!(c && c.video);
     const tracks = [];
-    if (c && c.audio) { ensureOut(); tracks.push(outDest.stream.getAudioTracks()[0].clone()); }
-    if (c && c.video) { ensureCanvas(); tracks.push(canvasStream.getVideoTracks()[0].clone()); }
-    say('getUserMedia ' + JSON.stringify(Object.keys(c || {})));
+    if (wantAudio) { ensureOut(); tracks.push(outDest.stream.getAudioTracks()[0].clone()); }
+    if (wantVideo) { ensureCanvas(); tracks.push(canvasStream.getVideoTracks()[0].clone()); }
+    say('getUserMedia synthetic ' + (tracks.map(t => t.kind).join('+') || 'empty'));
     return new MediaStream(tracks);
   };
 
@@ -97,26 +116,43 @@
   const keep = [];
   function addRemote(track) {
     if (track.kind !== 'audio') return;
-    isActive().then((on) => {
-      if (!on) return;
-      ensureCap();
-      const ms = new MediaStream([track]);
-      const el = new Audio(); el.muted = true; el.srcObject = ms; el.play().catch(() => {}); keep.push(el);   // Chrome needs a sink for remote WebRTC audio
-      capCtx.createMediaStreamSource(ms).connect(mix);
-      A.remoteTracks++; say('remote audio track ' + track.id);
-    });
+    if (track.__aihrCap) return;
+    track.__aihrCap = true;
+    ensureCap();
+    const ms = new MediaStream([track]);
+    const el = new Audio(); el.muted = true; el.srcObject = ms; el.play().catch(() => {}); keep.push(el);   // Chrome needs a sink for remote WebRTC audio
+    if (capCtx.state !== 'running') capCtx.resume().catch(() => {});
+    capCtx.createMediaStreamSource(ms).connect(mix);
+    A.remoteTracks++; say('remote audio track ' + track.id + ' n=' + A.remoteTracks);
+    // FR-012: трек кандидата закончился (ушёл из звонка) — снижаем счётчик, иначе peer «навсегда»
+    const onEnd = () => {
+      A.remoteTracks = Math.max(0, (A.remoteTracks || 1) - 1);
+      say('remote audio ended ' + track.id + ' left=' + A.remoteTracks);
+      try { track.removeEventListener('ended', onEnd); } catch (_) {}
+    };
+    try { track.addEventListener('ended', onEnd); } catch (_) {}
   }
   const OrigPC = window.RTCPeerConnection;
   if (OrigPC) {
     const Wrapped = function (...args) {
       const pc = new OrigPC(...args);
       pc.addEventListener('track', (e) => addRemote(e.track));
+      // уже текущие receivers (если track пришёл до listener)
+      try {
+        for (const r of pc.getReceivers()) {
+          if (r.track) addRemote(r.track);
+        }
+      } catch (_) {}
       return pc;
     };
     Wrapped.prototype = OrigPC.prototype;
     Object.setPrototypeOf(Wrapped, OrigPC);
     window.RTCPeerConnection = Wrapped;
   }
+  // подхватить уже существующие PC (редко, но после горячей подмены hook)
+  try {
+    // no-op: нельзя перечислить живые PC; rejoin после деплоя обязателен
+  } catch (_) {}
 
   // ---- API for Python (page.evaluate)
   A.setLabel = (s) => { label = s; };
@@ -130,6 +166,29 @@
     src.start(); say('play ' + audio.duration.toFixed(1) + 's');
     return audio.duration;
   };
+  // T-35: чат Телемоста (мягкий fail) + признак другого участника
+  A.hasPeer = () => A.remoteTracks > 0;
+  A.sendChat = async (text) => {
+    const t = String(text || '').trim(); if (!t) return false;
+    try {
+      const openers = Array.from(document.querySelectorAll('button, [role="button"], a')).filter(el =>
+        /чат|сообщен/i.test((el.innerText || el.getAttribute('aria-label') || '') + ''));
+      if (openers[0]) openers[0].click();
+      await new Promise(r => setTimeout(r, 200));
+      const input = document.querySelector('[contenteditable="true"]')
+        || document.querySelector('textarea')
+        || document.querySelector('input[type="text"]');
+      if (!input) { say('sendChat: no input'); return false; }
+      input.focus();
+      if (input.isContentEditable) { input.textContent = t; input.dispatchEvent(new InputEvent('input', {bubbles: true})); }
+      else { input.value = t; input.dispatchEvent(new Event('input', {bubbles: true})); }
+      const ent = new KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true});
+      input.dispatchEvent(ent);
+      say('sendChat ok ' + t.slice(0, 40));
+      A.recentChat = (A.recentChat || []).concat([t]).slice(-20);
+      return true;
+    } catch (e) { say('sendChat fail ' + e); return false; }
+  };
   A.state = () => ({active: A.active, listen: A.listen, playing: A.playing, remoteTracks: A.remoteTracks, utterances: A.utterances,
-    rms: Math.round(A.lastRms * 10000) / 10000, capState: capCtx && capCtx.state, outState: outCtx && outCtx.state, log: A.log.slice(-8)});
+    hasPeer: A.hasPeer(), rms: Math.round(A.lastRms * 10000) / 10000, capState: capCtx && capCtx.state, outState: outCtx && outCtx.state, log: A.log.slice(-8)});
 })();

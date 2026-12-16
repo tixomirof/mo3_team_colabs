@@ -36,9 +36,17 @@ STATE = os.environ.get("TELEMOST_STORAGE_STATE", "/state/storage_state.json")
 SHOTS = Path(os.environ.get("TELEMOST_SHOTS", "/work/shots"))
 MAX_MIN = float(os.environ.get("TELEMOST_MAX_MINUTES", "90"))
 BOT_NAME = os.environ.get("TELEMOST_BOT_LABEL", "AI-HR · интервьюер")
+# FR-012: сколько секунд без remoteTracks после того, как кандидат уже был → disconnect
+PEER_GONE_S = float(os.environ.get("TELEMOST_PEER_GONE_S", "8"))
 HOOK = (Path(__file__).with_name("hook.js")).read_text(encoding="utf-8")
-ARGS = ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", "--autoplay-policy=no-user-gesture-required",
+# fake-ui — чтобы не было диалога прав; fake-device оставляем как запасной путь ОС,
+# но hook.js обязан подменить GUM на тишину+canvas (иначе зелёный testsrc и писк микрофона).
+_SILENCE_WAV = Path(__file__).with_name("silence.wav")
+ARGS = ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream",
+        "--autoplay-policy=no-user-gesture-required",
         "--disable-blink-features=AutomationControlled", "--no-sandbox", "--disable-dev-shm-usage"]
+if _SILENCE_WAV.is_file():
+    ARGS.append(f"--use-file-for-fake-audio-capture={_SILENCE_WAV}")
 CREATE_LABELS = [r"^Новый звонок$", r"Создать видеовстречу", r"Создать встречу", r"Начать звонок"]
 JOIN_RE = re.compile(r"/(?:j|private-join)/(\d{6,})")
 
@@ -224,9 +232,18 @@ class BotSession:
         self.stop_flag = False
         self.last_utt_end = None
         self.listen = None
+        self.peer_seen = False          # кандидат хоть раз был (T-35: не говорить в пустой звонок)
+        self.peer_live = False          # сейчас есть remoteTracks
+        self.peer_lost_since: float | None = None
+        self.disconnect_sent = False    # FR-012: уже сообщили графу об обрыве
+        self.reconnect_sent = False     # FR-012: уже отправили reconnect после возврата peer
+        self.recent_chat: list[str] = []
 
     def on_utterance(self, b64: str, ts: float):
         self.loop.call_soon_threadsafe(self.utt.put_nowait, (b64, float(ts or 0), time.time()))
+        self.peer_seen = True           # первая фраза кандидата = запасной сигнал присутствия
+        self.peer_live = True
+        self.peer_lost_since = None
 
     async def start(self):
         self.ctx = await new_context(True, self.on_utterance)
@@ -244,6 +261,53 @@ class BotSession:
         self.status = "в звонке, ждёт кандидата"
         await shot(self.page, f"{self.token}_joined")
         self.task = asyncio.create_task(self.run())
+
+    async def _refresh_peer(self) -> bool:
+        """Живой peer по remoteTracks (не «навсегда» после первого появления)."""
+        live = False
+        try:
+            st = await self.frame_eval("()=>window.__aihr && window.__aihr.state()")
+            if isinstance(st, dict):
+                live = int(st.get("remoteTracks") or 0) > 0 or bool(st.get("hasPeer"))
+        except Exception:
+            live = False
+        if live:
+            self.peer_seen = True
+            self.peer_live = True
+            self.peer_lost_since = None
+            return True
+        if self.peer_live or (self.peer_seen and self.peer_lost_since is None):
+            self.peer_lost_since = time.time()
+        self.peer_live = False
+        return False
+
+    async def _post_event(self, http: httpx.AsyncClient, api: str, kind: str) -> bool:
+        try:
+            r = await http.post(f"{api}/event", data={"kind": kind})
+            if r.status_code == 200:
+                log.info("%s: event %s ok", self.token, kind)
+                return True
+            log.info("%s: event %s → %s %s", self.token, kind, r.status_code, r.text[:120])
+        except Exception as exc:  # noqa: BLE001
+            log.info("%s: event %s failed: %s", self.token, kind, exc)
+        return False
+
+    async def _send_chat(self, text: str) -> None:
+        """Дублировать реплику в чат Телемоста (мягкий fail, если UI недоступен)."""
+        parts, buf = [], (text or "").strip()
+        while buf:
+            parts.append(buf[:420])
+            buf = buf[420:]
+        for p in parts:
+            try:
+                ok = await self.frame_eval("t=>window.__aihr && window.__aihr.sendChat ? window.__aihr.sendChat(t) : false", p)
+                if ok:
+                    self.recent_chat.append(p)
+                    if len(self.recent_chat) > 30:
+                        self.recent_chat = self.recent_chat[-20:]
+            except Exception as exc:  # noqa: BLE001
+                log.info("chat send skipped: %s", exc)
+                break
 
     async def frame_eval(self, js, arg=None):
         fr = call_frame(self.page)
@@ -266,10 +330,53 @@ class BotSession:
                     self.error = f"приложение недоступно: {exc}"
                     await asyncio.sleep(2)
                     continue
-                # 1) speak every new AI-HR reply in order
+                peer = await self._refresh_peer()
+                try:
+                    self.aihr_snap = await self.frame_eval("()=>window.__aihr && window.__aihr.state()")
+                except Exception:
+                    self.aihr_snap = None
+                w = st.get("waiting") or ""
+                # FR-012: кандидат пропал из звонка → disconnect; вернулся на reconnect → reconnect
+                if w in ("answer", "ready") and self.peer_seen and not peer:
+                    gone = self.peer_lost_since is not None and (time.time() - self.peer_lost_since) >= PEER_GONE_S
+                    if gone and not self.disconnect_sent:
+                        if await self._post_event(http, api, "disconnect"):
+                            self.disconnect_sent = True
+                            self.status = "обрыв связи кандидата"
+                elif w == "reconnect" and peer and not self.reconnect_sent:
+                    if await self._post_event(http, api, "reconnect"):
+                        self.reconnect_sent = True
+                        self.disconnect_sent = False
+                        self.status = "кандидат переподключился"
+                elif w != "reconnect":
+                    self.reconnect_sent = False
+                    if peer:
+                        self.disconnect_sent = False
+
+                # 1) speak — только когда кандидат на связи (T-35); после обрыва не говорим в пустоту
+                can_speak = bool(peer) and not self.disconnect_sent and w != "reconnect"
+                if not self.peer_seen:
+                    self.status = "в звонке, ждёт кандидата"
+                # rejoin: уже озвученные (played_at) не повторять — иначе спам «готов?»
+                for m in st.get("messages", []):
+                    if m.get("speaker") == "AI-HR" and m.get("played_at"):
+                        self.played.add(m["id"])
+                # но текущий вопрос на answer/ready после входа бота — сказать ещё раз
+                # (после падения Docker пользователь иначе слышит тишину)
+                if not getattr(self, "_reask_current", False) and w in ("answer", "ready"):
+                    last_ai = None
+                    for m in st.get("messages", []):
+                        if m.get("speaker") == "AI-HR" and (m.get("tts") == "ready" or m.get("played_at")):
+                            last_ai = m["id"]
+                    if last_ai is not None:
+                        self.played.discard(last_ai)
+                        self._reask_current = True
+                        log.info("%s: re-ask current question %s after join", self.token, last_ai)
                 for m in st.get("messages", []):
                     if m.get("speaker") != "AI-HR" or m["id"] in self.played:
                         continue
+                    if not can_speak:
+                        break
                     tts = m.get("tts") or ""
                     if tts == "ready":
                         await self.set_listen(False)
@@ -281,6 +388,10 @@ class BotSession:
                             await http.post(f"{api}/played/{m['id']}")
                         except Exception:
                             pass
+                        # чат — один раз на текст, без дублей при rejoin
+                        txt = (m.get("text") or "").strip()
+                        if txt and txt not in self.recent_chat:
+                            await self._send_chat(txt)
                         if self.last_utt_end:
                             self.turns.append({"message_id": m["id"], "latency_s": round(t_play - self.last_utt_end, 2),
                                                "speech_s": round(dur, 1)})
@@ -290,21 +401,30 @@ class BotSession:
                     elif tts.startswith("error"):
                         self.played.add(m["id"])
                     else:
-                        break      # wait for TTS of this message before later ones
-                pending = any(m.get("speaker") == "AI-HR" and m["id"] not in self.played and not str(m.get("tts") or "").startswith("error")
+                        break  # pending TTS — ждём, не блокируя уже готовые ниже? только break
+                pending = any(m.get("speaker") == "AI-HR" and m["id"] not in self.played
+                              and not m.get("played_at")
+                              and not str(m.get("tts") or "").startswith("error")
                               for m in st.get("messages", []))
                 if st.get("ended") and not pending:
                     self.status = "собеседование завершено"
                     await asyncio.sleep(3)
                     break
-                if st.get("status") and re.search(r"Отказ|не пришёл", st["status"]):
-                    self.status = "кандидат отказался / не пришёл"
+                if st.get("status") and re.search(r"Отказ|не пришёл|не явил|отмен", st["status"], re.I):
+                    self.status = "кандидат отказался / не явился / отмена"
                     break
-                listen = st.get("waiting") == "answer" and not st.get("busy") and not pending
+                # слушать всегда в живом звонке (кроме озвучки / обрыва / конца) — иначе пропускаем «готов»
+                ended = bool(st.get("ended")) or w in ("finished", "decision", "failed", "none")
+                listen = (not pending and not st.get("busy") and not ended
+                          and not self.disconnect_sent and w != "reconnect")
                 await self.set_listen(listen)
-                if listen:
-                    self.status = "слушает кандидата"
-                elif st.get("waiting") in ("arrival", "consent"):
+                if self.disconnect_sent or w == "reconnect":
+                    self.status = "обрыв связи — ждёт переподключения кандидата"
+                elif listen:
+                    self.status = ("слушает кандидата" if w == "answer"
+                                   else "ждёт готовности кандидата" if w == "ready"
+                                   else "в звонке, слушает")
+                elif w in ("arrival", "consent", "slot_wait", "bot_wait") and not pending:
                     self.status = "в звонке, ждёт кандидата"
                 # 2) send candidate utterances to the app (GigaAM → граф)
                 while not self.utt.empty():
@@ -318,6 +438,8 @@ class BotSession:
                         await self.set_listen(False)
                         log.info("%s: распознано «%s»", self.token, r.json().get("text", "")[:80])
                         break
+                    if r.status_code == 200 and not r.json().get("speech"):
+                        continue  # шум / не тот этап — слушаем дальше
                 if time.time() - self.created > MAX_MIN * 60:
                     self.status = "превышено время ожидания"
                     break
@@ -345,7 +467,9 @@ class BotSession:
     def info(self) -> dict:
         return {"session_id": self.session_id, "token": self.token, "join_url": self.join_url, "status": self.status,
                 "joined_at": getattr(self, "joined_at", None),
-                "error": self.error, "media": self.media, "turns": self.turns, "alive": self.ctx is not None}
+                "error": self.error, "media": self.media, "turns": self.turns, "alive": self.ctx is not None,
+                "listen": self.listen, "peer_seen": self.peer_seen, "peer_live": self.peer_live,
+                "aihr": getattr(self, "aihr_snap", None)}
 
 
 class SessionIn(BaseModel):
@@ -365,6 +489,14 @@ async def create(body: SessionIn):
     old = SESSIONS.get(body.token)
     if old and old.ctx is not None:
         return old.info()
+    # повторный вход (watchdog rejoin): старая сессия уже мертва — убираем
+    if old:
+        old.stop_flag = True
+        try:
+            await old.close()
+        except Exception:  # noqa: BLE001
+            pass
+        SESSIONS.pop(body.token, None)
     s = BotSession(body.session_id, body.token, body.title, body.join_url)
     SESSIONS[body.token] = s
     try:
@@ -405,11 +537,18 @@ async def get(token: str):
 
 @app.post("/sessions/{token}/stop")
 async def stop(token: str):
-    s = SESSIONS.get(token)
+    s = SESSIONS.pop(token, None)
     if not s:
         raise HTTPException(404, "нет такой сессии")
-    if s.task:
-        s.stop_flag = True
-    else:
-        await s.close()
+    s.stop_flag = True
+    try:
+        if s.task and not s.task.done():
+            s.task.cancel()
+            try:
+                await s.task
+            except (asyncio.CancelledError, Exception):
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+    await s.close()
     return {"ok": True}
